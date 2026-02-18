@@ -25,6 +25,11 @@ Usage:
     keys = jax.random.split(key, 64)
     obs, states = reset_fn(keys, params)
     obs, states, rewards, dones, infos = step_fn(keys, states, actions, params)
+
+    # With control system:
+    from jax_distillation.control import default_industrial_config
+    control_config = default_industrial_config()
+    env = DistillationEnvJax(control_config=control_config)
 """
 
 import jax
@@ -35,6 +40,7 @@ from functools import partial
 from jax_distillation.column.config import (
     ColumnConfig,
     create_teaching_column_config,
+    create_config_with_external_control,
 )
 from jax_distillation.column.column import (
     FullColumnState,
@@ -43,6 +49,18 @@ from jax_distillation.column.column import (
     make_column_step_fn,
     create_initial_column_state,
 )
+from jax_distillation.control.state import (
+    ControlSystemState,
+    create_control_state,
+)
+from jax_distillation.control.config import (
+    ControlSystemConfig,
+    LOOP_AUTO,
+    QUALITY_OFF,
+    QUALITY_TEMPERATURE,
+    default_industrial_config,
+)
+from jax_distillation.control.system import control_step as _control_step
 
 
 class EnvState(NamedTuple):
@@ -53,12 +71,14 @@ class EnvState(NamedTuple):
         prev_x_D: Previous distillate composition for stability reward.
         prev_x_B: Previous bottoms composition for stability reward.
         time: Current timestep in episode.
+        control_state: Control system state (PI + measurement states).
     """
 
     column_state: FullColumnState
     prev_x_D: jnp.ndarray
     prev_x_B: jnp.ndarray
     time: jnp.ndarray
+    control_state: ControlSystemState
 
 
 class EnvParams(NamedTuple):
@@ -112,19 +132,61 @@ class DistillationEnvJax:
     - No Python conditionals on traced values
     - Fully JIT-compilable and vmap-compatible
 
+    Supports an optional layered control system via control_config.
+    When control_config is provided:
+    - The agent action is decoded into named values
+    - Control loops (PI + measurement) produce a ColumnAction
+    - The control state is tracked in EnvState
+
     Attributes:
         column_config: Configuration for the distillation column.
+        control_config: Optional control system configuration.
         default_params: Default environment parameters.
     """
 
-    def __init__(self, column_config: ColumnConfig = None):
+    def __init__(
+        self,
+        column_config: ColumnConfig = None,
+        control_config: ControlSystemConfig = None,
+    ):
         """Initialize the environment.
 
         Args:
             column_config: Column configuration. Uses teaching column if None.
+            control_config: Optional control system configuration.
+                If provided, enables layered control and adjusts the
+                action space. If None, uses legacy 4D action space.
         """
         self.column_config = column_config or create_teaching_column_config()
+        self.control_config = control_config
+        self._use_control = control_config is not None
+
+        # When control is active, disable embedded level control
+        if self._use_control:
+            external_reb = control_config.level_reboiler.mode == LOOP_AUTO
+            external_cond = control_config.level_condenser.mode == LOOP_AUTO
+            self.column_config = create_config_with_external_control(
+                self.column_config, external_reb, external_cond
+            )
+            # Build action name mapping for decode
+            from jax_distillation.control.action_spec import build_action_spec
+            self._action_spec = build_action_spec(control_config)
+            self._action_names = self._action_spec.names
+        else:
+            self._action_spec = None
+            self._action_names = None
+
         self._step_fn = make_column_step_fn(self.column_config)
+
+        # Create a template control state for initialization
+        if self._use_control:
+            self._template_control_state = create_control_state(control_config)
+        else:
+            # Dummy control config for creating a fixed-shape dummy state
+            self._dummy_control_config = default_industrial_config(self.column_config)
+            self._template_control_state = create_control_state(
+                self._dummy_control_config
+            )
 
     @property
     def default_params(self) -> EnvParams:
@@ -138,7 +200,7 @@ class DistillationEnvJax:
         """Reset environment to initial state (JIT-compilable).
 
         Args:
-            key: Random key (unused currently, for API compatibility).
+            key: Random key (for API compatibility and measurement noise).
             params: Environment parameters.
 
         Returns:
@@ -147,15 +209,18 @@ class DistillationEnvJax:
         column_state = create_initial_column_state(self.column_config)
 
         # Get initial compositions for stability tracking
-        # Use condenser/reboiler compositions as estimates
         initial_x_D = column_state.condenser.x
         initial_x_B = column_state.reboiler.x
+
+        # Initialize control state (always present for fixed pytree shape)
+        ctrl_state = self._template_control_state
 
         state = EnvState(
             column_state=column_state,
             prev_x_D=initial_x_D,
             prev_x_B=initial_x_B,
             time=jnp.array(0),
+            control_state=ctrl_state,
         )
 
         obs = self._get_obs(state)
@@ -172,21 +237,29 @@ class DistillationEnvJax:
         """Execute one environment step (JIT-compilable).
 
         Args:
-            key: Random key (unused currently, for API compatibility).
+            key: Random key for measurement noise.
             state: Current environment state.
-            action: Control action array [Q_R, reflux_ratio, B_setpoint, D_setpoint].
+            action: Control action array. Shape depends on control_config:
+                - No control: [Q_R, reflux_ratio, B_setpoint, D_setpoint]
+                - With control: shape matches build_action_spec() output
             params: Environment parameters.
 
         Returns:
             Tuple of (observation, new_state, reward, done, info).
         """
-        # Convert action array to ColumnAction
-        column_action = ColumnAction(
-            Q_R=action[0],
-            reflux_ratio=action[1],
-            B_setpoint=action[2],
-            D_setpoint=action[3],
-        )
+        if self._use_control:
+            column_action, new_ctrl_state = self._controlled_step(
+                key, state, action
+            )
+        else:
+            # Legacy: direct action mapping
+            column_action = ColumnAction(
+                Q_R=action[0],
+                reflux_ratio=action[1],
+                B_setpoint=action[2],
+                D_setpoint=action[3],
+            )
+            new_ctrl_state = state.control_state
 
         # Step physics
         new_column_state, outputs = self._step_fn(
@@ -218,6 +291,7 @@ class DistillationEnvJax:
             prev_x_D=x_D,
             prev_x_B=x_B,
             time=new_time,
+            control_state=new_ctrl_state,
         )
 
         obs = self._get_obs(new_state)
@@ -231,6 +305,45 @@ class DistillationEnvJax:
         )
 
         return obs, new_state, reward, done, info
+
+    def _controlled_step(
+        self,
+        key: jnp.ndarray,
+        state: EnvState,
+        action: jnp.ndarray,
+    ) -> Tuple[ColumnAction, ControlSystemState]:
+        """Convert agent action through control system to ColumnAction.
+
+        This is called when control_config is set. The action array
+        indices are mapped to named values using the ActionSpec built
+        at init time. Since self is in static_argnums, the name list
+        is available at trace time.
+
+        Args:
+            key: Random key for measurement noise.
+            state: Current environment state.
+            action: Agent action array (length = action_spec.n_dims).
+
+        Returns:
+            Tuple of (ColumnAction, new ControlSystemState).
+        """
+        # Build agent action dict from array using static name mapping
+        agent_action = {
+            name: action[i] for i, name in enumerate(self._action_names)
+        }
+
+        dt = self.column_config.simulation.dt
+
+        column_action, new_ctrl_state = _control_step(
+            state.control_state,
+            state.column_state,
+            agent_action,
+            self.control_config,
+            dt,
+            key,
+        )
+
+        return column_action, new_ctrl_state
 
     def _get_obs(self, state: EnvState) -> jnp.ndarray:
         """Extract observation from state (pure JAX).
@@ -335,22 +448,28 @@ class DistillationEnvJax:
         """Action space shape (for compatibility).
 
         Returns:
-            Shape tuple.
+            Shape tuple. Depends on control_config if set.
         """
+        if self._action_spec is not None:
+            return (self._action_spec.n_dims,)
         return (4,)  # Q_R, reflux_ratio, B_setpoint, D_setpoint
 
     @property
     def action_space_low(self) -> jnp.ndarray:
         """Action space lower bounds."""
+        if self._action_spec is not None:
+            return jnp.array([d.low for d in self._action_spec.dims])
         return jnp.array([0.0, 0.5, 0.0, 0.0])
 
     @property
     def action_space_high(self) -> jnp.ndarray:
         """Action space upper bounds."""
+        if self._action_spec is not None:
+            return jnp.array([d.high for d in self._action_spec.dims])
         return jnp.array([20000.0, 10.0, 0.2, 0.2])
 
 
-def make_env_fns(column_config: ColumnConfig = None):
+def make_env_fns(column_config: ColumnConfig = None, control_config=None):
     """Create pure functional reset and step functions.
 
     This is an alternative to the class-based API for users who prefer
@@ -358,6 +477,7 @@ def make_env_fns(column_config: ColumnConfig = None):
 
     Args:
         column_config: Column configuration. Uses teaching column if None.
+        control_config: Optional control system configuration.
 
     Returns:
         Tuple of (reset_fn, step_fn, default_params).
@@ -373,6 +493,6 @@ def make_env_fns(column_config: ColumnConfig = None):
         batch_reset = jax.vmap(reset_fn, in_axes=(0, None))
         batch_step = jax.vmap(step_fn, in_axes=(0, 0, 0, None))
     """
-    env = DistillationEnvJax(column_config)
+    env = DistillationEnvJax(column_config, control_config=control_config)
 
     return env.reset, env.step, env.default_params

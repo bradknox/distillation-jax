@@ -284,6 +284,43 @@ def create_teaching_column_config(
     )
 
 
+def create_config_with_external_control(
+    base_config: ColumnConfig,
+    external_level_reb: bool = False,
+    external_level_cond: bool = False,
+) -> ColumnConfig:
+    """Create a config with embedded level control disabled for external PI.
+
+    When external PI level loops are active, the embedded P-only
+    controllers in reboiler_step/condenser_step must become passthroughs.
+    Setting Kp=0 achieves this: B = B_setpoint, D = D_setpoint (no
+    proportional correction).
+
+    Args:
+        base_config: Original column configuration.
+        external_level_reb: If True, set Kp_level_reboiler=0.
+        external_level_cond: If True, set Kp_level_condenser=0.
+
+    Returns:
+        New ColumnConfig with Kp=0 for specified loops.
+    """
+    new_controllers = ControllerParams(
+        Kp_level_reboiler=jnp.array(0.0) if external_level_reb else base_config.controllers.Kp_level_reboiler,
+        Kp_level_condenser=jnp.array(0.0) if external_level_cond else base_config.controllers.Kp_level_condenser,
+        M_setpoint_reboiler=base_config.controllers.M_setpoint_reboiler,
+        M_setpoint_condenser=base_config.controllers.M_setpoint_condenser,
+    )
+    return ColumnConfig(
+        geometry=base_config.geometry,
+        thermo=base_config.thermo,
+        feed=base_config.feed,
+        controllers=new_controllers,
+        simulation=base_config.simulation,
+        hydraulics=base_config.hydraulics,
+        P=base_config.P,
+    )
+
+
 def validate_config(config: ColumnConfig) -> list[str]:
     """Validate column configuration for physical consistency.
 

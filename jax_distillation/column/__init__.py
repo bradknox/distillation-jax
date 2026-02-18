@@ -7,6 +7,7 @@ from jax_distillation.column.config import (
     ControllerParams,
     SimulationParams,
     create_teaching_column_config,
+    create_config_with_external_control,
 )
 from jax_distillation.column.column import (
     FullColumnState,
@@ -28,6 +29,7 @@ __all__ = [
     "ControllerParams",
     "SimulationParams",
     "create_teaching_column_config",
+    "create_config_with_external_control",
     "FullColumnState",
     "ColumnAction",
     "ColumnOutputs",

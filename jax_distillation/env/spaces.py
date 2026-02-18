@@ -139,6 +139,20 @@ def create_minimal_observation_space() -> spaces.Space:
     return spaces.Box(low=low, high=high, dtype=np.float32)
 
 
+def create_action_space_from_spec(action_spec) -> spaces.Space:
+    """Create a Gymnasium Box action space from an ActionSpec.
+
+    Convenience function that delegates to action_spec.box_space().
+
+    Args:
+        action_spec: ActionSpec instance from the control package.
+
+    Returns:
+        Gymnasium Box space matching the action spec dimensions.
+    """
+    return action_spec.box_space()
+
+
 class ObservationNormalizer:
     """Normalizes observations to [0, 1] range."""
 

@@ -12,6 +12,7 @@ from typing import Any
 from jax_distillation.column.config import (
     ColumnConfig,
     create_teaching_column_config,
+    create_config_with_external_control,
 )
 from jax_distillation.column.column import (
     FullColumnState,
@@ -73,6 +74,7 @@ class DistillationColumnEnv(gym.Env):
         include_holdups_in_obs: bool = False,
         terminate_on_constraint_violation: bool = False,
         render_mode: str | None = None,
+        control_config=None,
     ):
         """Initialize the distillation column environment.
 
@@ -81,10 +83,15 @@ class DistillationColumnEnv(gym.Env):
             reward_config: Reward configuration. Uses defaults if None.
             max_episode_steps: Maximum steps per episode.
             use_reduced_action_space: If True, only control Q_R and reflux ratio.
+                Ignored when control_config is provided.
             include_flows_in_obs: Include flow rates in observation.
             include_holdups_in_obs: Include liquid holdups in observation.
             terminate_on_constraint_violation: End episode on constraint violation.
             render_mode: Rendering mode ("human" or "rgb_array").
+            control_config: ControlSystemConfig for layered control.
+                If None, uses legacy behavior (direct action space).
+                If provided, builds ActionSpec-based action space and
+                runs control loops in step().
         """
         super().__init__()
 
@@ -95,6 +102,11 @@ class DistillationColumnEnv(gym.Env):
         self.terminate_on_constraint = terminate_on_constraint_violation
         self.render_mode = render_mode
 
+        # Control system
+        self.control_config = control_config
+        self._control_state = None
+        self.action_spec = None
+
         # Space parameters
         self.use_reduced_action_space = use_reduced_action_space
         self.include_flows_in_obs = include_flows_in_obs
@@ -102,7 +114,22 @@ class DistillationColumnEnv(gym.Env):
 
         # Create spaces
         n_trays = self.config.geometry.n_trays
-        if use_reduced_action_space:
+
+        if control_config is not None:
+            # Control system mode: build action space from ActionSpec
+            from jax_distillation.control.action_spec import build_action_spec
+            from jax_distillation.control.config import LOOP_AUTO
+
+            self.action_spec = build_action_spec(control_config)
+            self.action_space = self.action_spec.box_space()
+
+            # Disable embedded level control where external PI is active
+            external_reb = control_config.level_reboiler.mode == LOOP_AUTO
+            external_cond = control_config.level_condenser.mode == LOOP_AUTO
+            self.config = create_config_with_external_control(
+                self.config, external_reb, external_cond
+            )
+        elif use_reduced_action_space:
             self.action_space = create_reduced_action_space()
         else:
             self.action_space = create_action_space()
@@ -122,6 +149,7 @@ class DistillationColumnEnv(gym.Env):
         self._prev_x_D: float = 0.0
         self._prev_x_B: float = 0.0
         self._step_count: int = 0
+        self._rng_key = None
 
         # Default action values for reduced action space
         self._default_B_setpoint = 0.03
@@ -148,6 +176,11 @@ class DistillationColumnEnv(gym.Env):
         """
         super().reset(seed=seed)
 
+        # Initialize RNG for measurement noise
+        import jax
+        rng_seed = seed if seed is not None else 0
+        self._rng_key = jax.random.PRNGKey(rng_seed)
+
         # Handle options
         if options and "initial_state" in options:
             self._state = options["initial_state"]
@@ -155,6 +188,11 @@ class DistillationColumnEnv(gym.Env):
             self._state = create_initial_column_state(self.config)
 
         self._step_count = 0
+
+        # Initialize control system state if configured
+        if self.control_config is not None:
+            from jax_distillation.control.state import create_control_state
+            self._control_state = create_control_state(self.control_config)
 
         # Get initial products for stability tracking
         action = self._get_default_action()
@@ -173,14 +211,27 @@ class DistillationColumnEnv(gym.Env):
     ) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
         """Execute one environment step.
 
+        When control_config is set, the flow is:
+        1. Decode agent action via ActionSpec
+        2. Run control_step to produce ColumnAction
+        3. Step the physics
+        4. Return observation and info with controller details
+
         Args:
             action: Control action from the agent.
 
         Returns:
             Tuple of (observation, reward, terminated, truncated, info).
         """
-        # Convert action to ColumnAction
-        column_action = self._process_action(action)
+        import jax
+
+        if self.control_config is not None:
+            # Control system path
+            column_action, control_info = self._control_step(action)
+        else:
+            # Legacy path
+            column_action = self._process_action(action)
+            control_info = None
 
         # Step the simulation (using JIT-compiled function)
         self._state, outputs = self._jit_step_fn(self._state, column_action)
@@ -228,8 +279,59 @@ class DistillationColumnEnv(gym.Env):
             "Q_R": float(outputs.Q_R),
             "Q_C": float(outputs.Q_C),
         }
+        if control_info is not None:
+            info["control"] = control_info
+        if self.action_spec is not None:
+            info["action_spec"] = self.action_spec.to_dicts()
 
         return observation, reward, terminated, truncated, info
+
+    def _control_step(self, action: np.ndarray) -> tuple[ColumnAction, dict]:
+        """Run control system to produce ColumnAction from agent action.
+
+        Args:
+            action: Raw action array from agent.
+
+        Returns:
+            Tuple of (ColumnAction, control_info dict).
+        """
+        import jax
+        import jax.numpy as jnp
+        from jax_distillation.control.system import control_step
+        from jax_distillation.control.config import LOOP_AUTO
+
+        # Clip and decode action
+        action = np.clip(action, self.action_space.low, self.action_space.high)
+        agent_action_dict = self.action_spec.decode(action)
+
+        # Convert dict values to jnp arrays
+        agent_action_jax = {
+            k: jnp.array(v) for k, v in agent_action_dict.items()
+        }
+
+        dt = self.config.simulation.dt
+        self._rng_key, subkey = jax.random.split(self._rng_key)
+
+        column_action, new_control_state = control_step(
+            self._control_state,
+            self._state,
+            agent_action_jax,
+            self.control_config,
+            dt,
+            subkey,
+        )
+        self._control_state = new_control_state
+
+        # Build control info for debugging
+        control_info = {
+            "Q_R_cmd": float(column_action.Q_R),
+            "reflux_ratio_cmd": float(column_action.reflux_ratio),
+            "B_cmd": float(column_action.B_setpoint),
+            "D_cmd": float(column_action.D_setpoint),
+            "agent_action": agent_action_dict,
+        }
+
+        return column_action, control_info
 
     def _process_action(self, action: np.ndarray) -> ColumnAction:
         """Convert numpy action to ColumnAction.

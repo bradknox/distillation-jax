@@ -136,11 +136,60 @@ The default observation includes (28 dimensions for 10-tray column):
 
 ### Action Space
 
-4-dimensional continuous action:
+The action space is **configuration-dependent**, adapting to which control loops are enabled. When a controller is ON, the agent sets a setpoint; when OFF, the agent sets the manipulated variable directly.
+
+**Default (no control system):** 4-dimensional continuous action:
 - `Q_R`: Reboiler duty [0, 20000] W
 - `reflux_ratio`: Reflux ratio [1, 10]
 - `B_setpoint`: Bottoms flow setpoint [0.01, 0.1] mol/s
 - `D_setpoint`: Distillate flow setpoint [0.01, 0.1] mol/s
+
+**With level PI control (typical):** 2-dimensional (PI handles B/D flows):
+- `Q_R`: Reboiler duty [0, 20000] W
+- `reflux_ratio`: Reflux ratio [1, 10]
+
+**With level + temperature quality control:** 2-dimensional (agent sets setpoints):
+- `T_bottom_setpoint`: Bottom tray temperature setpoint [330, 380] K
+- `T_top_setpoint`: Top tray temperature setpoint [330, 370] K
+
+Use `env.action_spec` to inspect the active action dimensions at runtime.
+
+### Control Architecture
+
+The simulator supports an industrial-standard layered control system:
+
+**Layer 1 - Regulatory (Inventory):**
+- Reboiler level PI controller: maintains holdup by adjusting bottoms flow B
+- Condenser level PI controller: maintains holdup by adjusting distillate flow D
+
+**Layer 2 - Quality (Product):**
+- Distillate quality controller: temperature or composition control via reflux ratio
+- Bottoms quality controller: temperature or composition control via reboiler duty Q_R
+
+Each loop can be ON (AUTO), ON (MANUAL), or OFF:
+- **AUTO**: PI controller tracks setpoint; agent sets the setpoint
+- **MANUAL**: Agent controls the manipulated variable directly; PI is bypassed
+- **OFF**: No controller; agent controls the lower-level variable
+
+```python
+from jax_distillation.control.config import default_industrial_config
+
+# Level loops ON (AUTO), quality loops OFF
+ctrl_config = default_industrial_config()
+
+# Create env with control system
+env = DistillationColumnEnv(control_config=ctrl_config)
+print(env.action_spec.names)  # ['Q_R', 'reflux_ratio']
+```
+
+Optional auto-tuning identifies process dynamics via step tests and computes PI gains using Skogestad IMC (SIMC) rules:
+
+```python
+from jax_distillation.control.tuning import auto_tune
+
+tuned_config = auto_tune(column_config, ctrl_config, verbose=True)
+env = DistillationColumnEnv(control_config=tuned_config)
+```
 
 ### Reward Function
 
@@ -156,17 +205,20 @@ Configurable reward with components:
 # Basic simulation with plots
 python examples/basic_simulation.py
 
-# Step response analysis
-python examples/step_response.py
+# Controlled simulation (legacy vs PI level control)
+python examples/controlled_simulation.py
+
+# Setpoint tracking with control system
+python examples/setpoint_tracking.py
+
+# Generate operator intervention datasets for offline RL
+python examples/generate_operator_rollouts.py
+
+# Interactive dashboard with real-time control
+python examples/dashboard_demo.py
 
 # Vectorized parallel simulation
 python examples/vectorized_sim.py
-
-# RL training with stable-baselines3 (NumPy-based)
-python examples/rl_training.py
-
-# Pure JAX RL training with vmap (high throughput)
-python examples/purejax_training.py
 ```
 
 ### Performance
@@ -190,11 +242,25 @@ jax_distillation/
 │   ├── condenser.py       # Condenser model
 │   ├── config.py          # Configuration dataclasses
 │   └── column.py          # Full column assembly
+├── control/
+│   ├── pi.py              # PI controller with anti-windup
+│   ├── measurement.py     # Measurement models (noise, delay)
+│   ├── config.py          # Control system configuration
+│   ├── state.py           # Control system state
+│   ├── system.py          # Control step logic
+│   ├── action_spec.py     # Dynamic action space specification
+│   ├── tuning.py          # Auto-tuning (step test + SIMC)
+│   └── tuning_cache.py    # Tuning result caching
+├── data_generation/
+│   └── operator_interventions.py  # Operator trajectory generator
 ├── env/
 │   ├── base_env.py        # Gymnasium environment
+│   ├── jax_env.py         # JAX-native environment (JIT/vmap)
 │   ├── spaces.py          # Action/observation spaces
 │   ├── rewards.py         # Reward functions
 │   └── wrappers.py        # Environment wrappers
+├── visualization/
+│   └── dashboard.py       # Interactive Matplotlib dashboard
 └── validation/
     ├── conservation.py    # Mass/energy balance checks
     ├── steady_state.py    # Steady state validation
