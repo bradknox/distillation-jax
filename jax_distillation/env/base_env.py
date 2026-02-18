@@ -6,6 +6,7 @@ on distillation column control tasks.
 
 import gymnasium as gym
 import numpy as np
+import jax
 import jax.numpy as jnp
 from typing import Any
 
@@ -156,8 +157,13 @@ class DistillationColumnEnv(gym.Env):
         self._default_D_setpoint = 0.02
 
         # Create JIT-compiled step function for performance
-        import jax
         self._jit_step_fn = jax.jit(make_column_step_fn(self.config))
+
+        # Create batched step function for scan-based multi_step
+        if self.control_config is not None:
+            self._batched_step_fn = self._make_scan_step_fn()
+        else:
+            self._batched_step_fn = None
 
     def reset(
         self,
@@ -332,6 +338,122 @@ class DistillationColumnEnv(gym.Env):
         }
 
         return column_action, control_info
+
+    def _make_scan_step_fn(self):
+        """Create JIT-compiled batch step function for scan.
+
+        Returns a function that runs N steps of control_step + column_step
+        using jax.lax.scan for efficient batched execution.
+        """
+        config = self.config
+        control_config = self.control_config
+        col_step_fn = make_column_step_fn(config)
+        from jax_distillation.control.system import control_step as ctrl_step
+
+        @jax.jit
+        def batched_step(col_state, ctrl_state, agent_action_jax, rng_keys):
+            dt = config.simulation.dt
+
+            def scan_body(carry, rng_key):
+                cs, cts = carry
+                col_action, new_cts = ctrl_step(
+                    cts, cs, agent_action_jax, control_config, dt, rng_key
+                )
+                new_cs, outputs = col_step_fn(cs, col_action)
+                return (new_cs, new_cts), (
+                    outputs, col_action, new_cs.condenser.M, new_cs.reboiler.M
+                )
+
+            final_carry, stacked = jax.lax.scan(
+                scan_body, (col_state, ctrl_state), rng_keys
+            )
+            return final_carry, stacked
+
+        return batched_step
+
+    def multi_step(
+        self, action: np.ndarray, n_steps: int
+    ) -> tuple[list[dict], bool]:
+        """Run N environment steps efficiently.
+
+        Uses jax.lax.scan for batched execution when n_steps > 5 and
+        control_config is set. Falls back to a Python loop otherwise.
+
+        Args:
+            action: Action array (held constant for all N steps).
+            n_steps: Number of steps to execute.
+
+        Returns:
+            Tuple of (list of info dicts, terminated flag).
+        """
+        if n_steps <= 0:
+            return [], False
+
+        # Fall back to Python loop for small counts or legacy mode
+        if n_steps <= 5 or self._batched_step_fn is None:
+            infos = []
+            terminated = False
+            for _ in range(n_steps):
+                obs, reward, term, trunc, info = self.step(action)
+                infos.append(info)
+                if term or trunc:
+                    terminated = True
+                    break
+            return infos, terminated
+
+        # Scan path: efficient batched execution
+        # 1. Decode action once
+        clipped = np.clip(action, self.action_space.low, self.action_space.high)
+        agent_action_dict = self.action_spec.decode(clipped)
+        agent_action_jax = {
+            k: jnp.array(v) for k, v in agent_action_dict.items()
+        }
+
+        # 2. Pre-split RNG keys
+        rng_keys = jax.random.split(self._rng_key, n_steps + 1)
+        self._rng_key = rng_keys[-1]
+        step_keys = rng_keys[:n_steps]
+
+        # 3. Run scan
+        (new_col_state, new_ctrl_state), stacked = self._batched_step_fn(
+            self._state, self._control_state, agent_action_jax, step_keys
+        )
+
+        # 4. Update internal state
+        self._state = new_col_state
+        self._control_state = new_ctrl_state
+        self._step_count += n_steps
+
+        # 5. Unstack scan outputs into info dicts
+        stacked_outputs, stacked_actions, stacked_cond_M, stacked_reb_M = stacked
+        infos = []
+        for i in range(n_steps):
+            info = {
+                "step": self._step_count - n_steps + i + 1,
+                "time": float(stacked_outputs.x_D[i]) * 0,  # placeholder
+                "condenser_holdup": float(stacked_cond_M[i]),
+                "reboiler_holdup": float(stacked_reb_M[i]),
+                "outputs": {
+                    "D": float(stacked_outputs.D[i]),
+                    "x_D": float(stacked_outputs.x_D[i]),
+                    "B": float(stacked_outputs.B[i]),
+                    "x_B": float(stacked_outputs.x_B[i]),
+                    "Q_R": float(stacked_outputs.Q_R[i]),
+                    "Q_C": float(stacked_outputs.Q_C[i]),
+                },
+                "control": {
+                    "Q_R_cmd": float(stacked_actions.Q_R[i]),
+                    "reflux_ratio_cmd": float(stacked_actions.reflux_ratio[i]),
+                    "B_cmd": float(stacked_actions.B_setpoint[i]),
+                    "D_cmd": float(stacked_actions.D_setpoint[i]),
+                },
+            }
+            infos.append(info)
+
+        # 6. Check termination on final state
+        terminated = self._step_count >= self.max_episode_steps
+
+        return infos, terminated
 
     def _process_action(self, action: np.ndarray) -> ColumnAction:
         """Convert numpy action to ColumnAction.
