@@ -248,8 +248,32 @@ def _skogestad_pi_tuning(model, tau_c_factor=2.0, min_Ti=1.0):
     return {"Kp": float(Kp), "Ti": float(Ti)}
 
 
+def _create_settle_config(control_config):
+    """Create a control config for settling to steady state.
+
+    All level loops AUTO, quality loops OFF. This ensures the column
+    reaches a realistic operating point before step testing.
+
+    Args:
+        control_config: Original control configuration.
+
+    Returns:
+        ControlSystemConfig with all level loops AUTO, quality OFF.
+    """
+    return ControlSystemConfig(
+        level_reboiler=control_config.level_reboiler._replace(mode=LOOP_AUTO),
+        level_condenser=control_config.level_condenser._replace(mode=LOOP_AUTO),
+        quality_distillate=control_config.quality_distillate._replace(
+            quality_mode=QUALITY_OFF
+        ),
+        quality_bottoms=control_config.quality_bottoms._replace(
+            quality_mode=QUALITY_OFF
+        ),
+    )
+
+
 def _create_test_config(control_config, loop_name):
-    """Create a control config for step testing.
+    """Create a control config for the step-test phase.
 
     For quality loop tests: level loops stay AUTO, quality loops OFF.
     For level loop tests: test loop MANUAL, other level AUTO, quality OFF.
@@ -295,6 +319,15 @@ def _create_test_config(control_config, loop_name):
         )
     else:
         raise ValueError(f"Unknown loop name: {loop_name}")
+
+
+# Mapping from loop name to the info["control"] key for the MV
+_MV_INFO_KEYS = {
+    "level_reboiler": "B_cmd",
+    "level_condenser": "D_cmd",
+    "quality_distillate": "reflux_ratio_cmd",
+    "quality_bottoms": "Q_R_cmd",
+}
 
 
 def _get_mv_cv(loop_name, control_config, env):
@@ -355,16 +388,24 @@ def step_test(
     step_fraction=0.1,
     n_settle=500,
     n_response=500,
+    n_stabilize=50,
     verbose=False,
 ):
     """Run deterministic open-loop step test for one control loop.
 
-    Creates a temporary environment configured for the step test,
-    settles to steady state, applies a step to the MV, and records
-    the CV response.
+    Uses a two-phase approach for reliable identification:
 
-    For quality loops: level loops remain in AUTO for stability.
-    For level loops: the other level loop stays in AUTO.
+    Phase 1 (settle): Run all loops in AUTO to reach a realistic steady
+    state. Record the MV value that the PI controller converges to.
+
+    Phase 2 (step test): Create a new env with the test loop in MANUAL,
+    initialized from the settled state. Hold the MV at its steady-state
+    value briefly (stabilization), then apply a step and record the
+    CV response.
+
+    This ensures the step test starts from a normal operating point
+    where holdups are at their setpoints, avoiding distorted dynamics
+    from flooded or depleted vessels.
 
     Args:
         column_config: Column configuration.
@@ -372,8 +413,9 @@ def step_test(
         loop_name: Loop to test: "level_reboiler", "level_condenser",
             "quality_distillate", or "quality_bottoms".
         step_fraction: Step size as fraction of MV range.
-        n_settle: Steps to reach steady state.
-        n_response: Steps to record response.
+        n_settle: Steps to reach steady state (all loops AUTO).
+        n_response: Steps to record step response.
+        n_stabilize: Steps to stabilize after switching to MANUAL.
         verbose: Print progress information.
 
     Returns:
@@ -383,25 +425,76 @@ def step_test(
 
     dt = float(column_config.simulation.dt)
 
-    # Create test control config
-    test_config = _create_test_config(control_config, loop_name)
-
-    # Create environment with test config
-    env = DistillationColumnEnv(
+    # ---- Phase 1: Settle with all loops AUTO ----
+    settle_config = _create_settle_config(control_config)
+    settle_env = DistillationColumnEnv(
         config=column_config,
-        control_config=test_config,
-        max_episode_steps=n_settle + n_response + 100,
+        control_config=settle_config,
+        max_episode_steps=n_settle + 100,
     )
 
-    # Get MV name and CV extractor
-    mv_name, cv_extractor = _get_mv_cv(loop_name, control_config, env)
+    obs, info = settle_env.reset(seed=0)
+    default_action = settle_env.action_spec.default_action()
 
-    # Get default action
-    default_action = env.action_spec.default_action()
+    if verbose:
+        print(f"  Settling for {n_settle} steps (all loops AUTO)...")
 
-    # Find MV index in action array
+    for _ in range(n_settle):
+        obs, _, _, _, info = settle_env.step(default_action)
+
+    # Extract the steady-state MV from the PI controller output
+    mv_info_key = _MV_INFO_KEYS[loop_name]
+    mv_steady = float(info["control"][mv_info_key])
+    settled_state = settle_env._state
+    settled_control_state = settle_env._control_state
+
+    # Get CV extractor (uses the settle env for initial reading)
+    _, cv_extractor = _get_mv_cv(loop_name, control_config, settle_env)
+    cv_at_settle = cv_extractor(settle_env, info)
+
+    if verbose:
+        print(f"  Settled: CV={cv_at_settle:.6f}, MV(PI)={mv_steady:.4f}")
+
+    # ---- Phase 2: Step test with test loop MANUAL ----
+    #
+    # Two critical details for correct identification:
+    #
+    # 1. Disable embedded P-controllers in the column config.  During
+    #    normal operation the external PI is active (LOOP_AUTO), which
+    #    sets Kp_embedded=0 -- the reboiler/condenser are pure
+    #    integrators.  The step test must see the SAME plant dynamics,
+    #    so we pre-disable the embedded Kps.  When the env __init__
+    #    calls create_config_with_external_control with external=False
+    #    for the MANUAL loop, it reads the already-zero Kp and keeps it.
+    #
+    # 2. Carry over the control state from the settle env.  This gives
+    #    the condenser PI (still AUTO in the test env) its accumulated
+    #    integral term, preventing a cold-start transient that would
+    #    distort reflux flow and contaminate the reboiler step response.
+    from jax_distillation.column.config import create_config_with_external_control
+    test_column_config = create_config_with_external_control(
+        column_config,
+        external_level_reb=True,
+        external_level_cond=True,
+    )
+
+    test_config = _create_test_config(control_config, loop_name)
+    test_env = DistillationColumnEnv(
+        config=test_column_config,
+        control_config=test_config,
+        max_episode_steps=n_stabilize + n_response + 100,
+    )
+
+    # Initialize from settled column state AND control state
+    test_env.reset(seed=0, options={"initial_state": settled_state})
+    test_env._control_state = settled_control_state
+
+    # Get MV name and find its index in the test env's action spec
+    mv_name, cv_extractor = _get_mv_cv(loop_name, control_config, test_env)
+
+    test_action = test_env.action_spec.default_action()
     mv_index = None
-    for i, dim in enumerate(env.action_spec.dims):
+    for i, dim in enumerate(test_env.action_spec.dims):
         if dim.name == mv_name:
             mv_index = i
             break
@@ -409,37 +502,41 @@ def step_test(
     if mv_index is None:
         raise ValueError(
             f"MV '{mv_name}' not found in action spec: "
-            f"{[d.name for d in env.action_spec.dims]}"
+            f"{[d.name for d in test_env.action_spec.dims]}"
         )
 
-    # Reset and settle
-    obs, info = env.reset(seed=0)
+    # Set MV to the steady-state value from the PI controller
+    test_action[mv_index] = np.clip(
+        mv_steady,
+        test_env.action_space.low[mv_index],
+        test_env.action_space.high[mv_index],
+    )
 
-    if verbose:
-        print(f"  Settling for {n_settle} steps...")
-
-    for _ in range(n_settle):
-        obs, _, _, _, info = env.step(default_action)
+    # Stabilize: run briefly at steady-state MV to let other loops
+    # re-establish their integral terms after the env switch
+    for _ in range(n_stabilize):
+        obs, _, _, _, info = test_env.step(test_action)
 
     # Record CV at steady state
-    cv_initial = cv_extractor(env, info)
-    mv_initial = float(default_action[mv_index])
+    cv_initial = cv_extractor(test_env, info)
+    mv_initial = float(test_action[mv_index])
 
     if verbose:
         print(f"  CV initial: {cv_initial:.6f}, MV initial: {mv_initial:.4f}")
 
     # Compute step size
     mv_range = float(
-        env.action_space.high[mv_index] - env.action_space.low[mv_index]
+        test_env.action_space.high[mv_index]
+        - test_env.action_space.low[mv_index]
     )
     mv_step = step_fraction * mv_range
 
     # Apply step (clip to bounds)
-    step_action = default_action.copy()
+    step_action = test_action.copy()
     step_action[mv_index] = np.clip(
         step_action[mv_index] + mv_step,
-        env.action_space.low[mv_index],
-        env.action_space.high[mv_index],
+        test_env.action_space.low[mv_index],
+        test_env.action_space.high[mv_index],
     )
     actual_step = float(step_action[mv_index]) - mv_initial
 
@@ -449,8 +546,8 @@ def step_test(
     # Record response
     cv_response = np.zeros(n_response)
     for i in range(n_response):
-        obs, _, _, _, info = env.step(step_action)
-        cv_response[i] = cv_extractor(env, info)
+        obs, _, _, _, info = test_env.step(step_action)
+        cv_response[i] = cv_extractor(test_env, info)
 
     cv_final = float(cv_response[-1])
 
@@ -623,6 +720,39 @@ def auto_tune(
             result.model,
             min_Ti=30.0 if is_level else 1.0,
         )
+
+        # Sign sanity check: tuned Kp must match the default Kp sign.
+        # A sign mismatch means the step test identified the wrong
+        # direction (e.g., from a bad operating point) and the tuned
+        # gains would cause divergence.
+        if loop_name == "level_reboiler":
+            default_Kp = float(control_config.level_reboiler.pi_params.Kp)
+        elif loop_name == "level_condenser":
+            default_Kp = float(control_config.level_condenser.pi_params.Kp)
+        elif loop_name == "quality_distillate":
+            default_Kp = float(
+                control_config.quality_distillate.pi_params.Kp
+            )
+        else:
+            default_Kp = float(control_config.quality_bottoms.pi_params.Kp)
+
+        if default_Kp != 0.0 and gains["Kp"] != 0.0:
+            if np.sign(gains["Kp"]) != np.sign(default_Kp):
+                if verbose:
+                    print(
+                        f"  WARNING: Tuned Kp sign ({gains['Kp']:+.4f}) "
+                        f"differs from default ({default_Kp:+.4f}). "
+                        f"Keeping default gains."
+                    )
+                gains = {"Kp": default_Kp, "Ti": float(
+                    control_config.level_reboiler.pi_params.Ti
+                    if "reboiler" in loop_name
+                    else control_config.level_condenser.pi_params.Ti
+                    if "condenser" in loop_name
+                    else control_config.quality_distillate.pi_params.Ti
+                    if "distillate" in loop_name
+                    else control_config.quality_bottoms.pi_params.Ti
+                )}
 
         tuning_results[loop_name] = {
             "Kp": float(gains["Kp"]),

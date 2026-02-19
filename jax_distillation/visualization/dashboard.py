@@ -14,9 +14,13 @@ Usage:
     dashboard.run()  # Opens interactive window
 """
 
+import csv
 import math
+import shutil
 import textwrap
 import time
+from datetime import datetime
+from pathlib import Path
 
 import numpy as np
 import matplotlib
@@ -200,6 +204,66 @@ _TREND_META = {
 }
 
 
+# Simulator parameter slider definitions (key, label, range, default, tooltip)
+_PARAM_SLIDER_SPECS = [
+    {
+        "key": "murphree_efficiency",
+        "label": "Tray Efficiency (Murphree)",
+        "low": 0.5, "high": 1.0, "default": 0.7,
+        "tooltip": (
+            "Tray Efficiency (Murphree): How effective each "
+            "tray is at separating methanol from water. "
+            "1.0 = perfect separation per tray, 0.5 = only "
+            "half as effective. Changing this requires "
+            "recompiling the simulation."
+        ),
+    },
+    {
+        "key": "tau_L",
+        "label": "Liquid Drain Speed (\u03c4_L)",
+        "low": 0.5, "high": 15.0, "default": 3.0,
+        "tooltip": (
+            "Liquid Drain Speed (\u03c4_L): How quickly liquid "
+            "flows down from tray to tray, in seconds. "
+            "Smaller = faster drainage. Range: 0.5 to 15 s."
+        ),
+    },
+    {
+        "key": "j",
+        "label": "Vapor-Liquid Coupling (j)",
+        "low": -5.0, "high": 5.0, "default": 0.0,
+        "tooltip": (
+            "Vapor-Liquid Coupling (j): How much the vapor "
+            "flow affects the liquid flow on each tray. "
+            "0 = no coupling, positive = vapor pushes liquid "
+            "down faster. Range: \u22125 to +5."
+        ),
+    },
+    {
+        "key": "q",
+        "label": "Feed Condition (q)",
+        "low": 0.0, "high": 1.0, "default": 1.0,
+        "tooltip": (
+            "Feed Condition (q): Whether the feed enters as "
+            "liquid or vapor. 1.0 = all liquid (cold feed), "
+            "0.0 = all vapor (hot feed). Most columns use "
+            "liquid feed (q near 1)."
+        ),
+    },
+    {
+        "key": "z_F",
+        "label": "Feed Methanol Fraction (z_F)",
+        "low": 0.0, "high": 1.0, "default": 0.5,
+        "tooltip": (
+            "Feed Methanol Fraction (z_F): How much methanol "
+            "is in the feed mixture. 0.5 = half methanol, "
+            "half water. Higher values mean the column has "
+            "less work to do."
+        ),
+    },
+]
+
+
 class Dashboard:
     """Interactive dashboard for distillation column control.
 
@@ -256,6 +320,17 @@ class Dashboard:
         # Default: 1x (real time)
         self._speed_mult = 1.0
 
+        # Auto-tuning state
+        self._base_control_config = env.control_config
+        self._tune_cache_dir = Path("artifacts/tuning_cache")
+
+        # Session logging state
+        self._log_rows = []
+        self._log_dir = Path("artifacts/logs")
+        self._log_file = self._log_dir / "dashboard_latest.csv"
+        self._log_last_flush = 0.0
+        self._log_flush_interval = 5.0
+
         # Build figure
         self._build_figure()
 
@@ -266,6 +341,9 @@ class Dashboard:
         self._paused = True
         self._last_animate_time = time.monotonic()
         self._sim_debt = 0.0  # Accumulated fractional sim-seconds owed
+
+        # Check tuning cache for initial config
+        self._check_and_apply_tuning()
 
     def _init_history(self):
         """Initialize history buffers for trend plots."""
@@ -287,9 +365,17 @@ class Dashboard:
         n_sliders = self.n_action_dims
 
         # Layout: trends on left (4 rows x 2 cols), profiles on right (2 rows)
-        # Bottom area: action sliders, speed slider, buttons, help text
-        # All sliders (action + speed) in a contiguous block
-        gridspec_bottom = max(0.28, 0.18 + 0.03 * n_sliders)
+        # Bottom area: two-column slider layout
+        #   Left column: action sliders + speed slider + Start button
+        #   Right column: simulator parameter sliders + Apply button
+        n_param_sliders = len(_PARAM_SLIDER_SPECS)
+        row_h = 0.024          # slider row spacing (slider axes are 0.016 high)
+
+        # Compute gridspec_bottom from actual content height of both columns
+        right_h = row_h * n_param_sliders + 0.024  # param sliders + apply button
+        left_h = row_h * n_sliders + 0.040         # action sliders + speed + buttons
+        # 0.091 = 0.076 (gap above for axis-label clearance) + 0.015 (bottom pad)
+        gridspec_bottom = max(0.22, 0.091 + max(right_h, left_h))
 
         fig = plt.figure(figsize=_screen_capped_figsize(16, 12))
         self.fig = fig
@@ -443,18 +529,42 @@ class Dashboard:
                       ec="0.7", alpha=0.95),
         )
 
-        # --- Slider positioning ---
-        # All sliders in a contiguous block below the plot area.
-        # gap of 0.08 between gridspec_bottom and first slider for tick labels
-        slider_top_y = gridspec_bottom - 0.08
+        # --- Two-column slider layout ---
+        # Left column: action sliders, speed slider, Start button
+        # Right column: simulator parameter sliders + Apply button
+        # Headers sit on their own row ABOVE the first slider row.
+        header_h = 0.018       # space from header baseline to first slider
+        left_x = 0.13         # left track start
+        left_w = 0.25         # left track width (ends at 0.38)
+        right_x = 0.65        # right track start
+        right_w = 0.28        # right track width (ends at 0.93)
 
-        # --- Action sliders ---
+        # First slider row; gap of 0.076 clears axis labels + header text
+        slider_top_y = gridspec_bottom - 0.076
+
+        # ---- Headers (own row above sliders, aligned with slider labels) ----
+        # Slider labels are right-aligned to just left of the track.
+        # Align headers to the track x with ha="left" for consistent look.
+        header_y = slider_top_y + header_h
+        fig.text(
+            left_x, header_y,
+            "Action Controls",
+            ha="left", va="bottom", fontsize=8, fontweight="bold",
+            color="0.4",
+        )
+        fig.text(
+            right_x, header_y,
+            "Simulator Parameters",
+            ha="left", va="bottom", fontsize=8, fontweight="bold",
+            color="0.4",
+        )
+
+        # ---- Left column: Action sliders ----
         self.sliders = []
         self._slider_tooltips = {}
         for i, dim in enumerate(self.action_spec.dims):
-            y_pos = slider_top_y - 0.03 * i
-            ax_slider = fig.add_axes([0.15, y_pos, 0.55, 0.02])
-            # Use technical English display name (units shown after number)
+            y_pos = slider_top_y - row_h * i
+            ax_slider = fig.add_axes([left_x, y_pos, left_w, 0.016])
             display_name = _SLIDER_DISPLAY_NAMES.get(dim.name, dim.name)
             slider = Slider(
                 ax_slider, display_name,
@@ -464,7 +574,6 @@ class Dashboard:
             )
             slider.label.set_fontsize(8)
             slider.valtext.set_fontsize(7)
-            # Format value with units suffix (or plain number if no units)
             units_suffix = f" {dim.units}" if dim.units else ""
             slider.valtext.set_text(f"{dim.default:.4g}{units_suffix}")
             slider.on_changed(
@@ -473,7 +582,6 @@ class Dashboard:
                 )
             )
             self.sliders.append(slider)
-            # Use jargon-free tooltip, with range info appended
             tip = _SLIDER_TOOLTIPS.get(dim.name, f"{display_name}: {dim.description}")
             tip += f" Range: {dim.low} to {dim.high}"
             if dim.units:
@@ -482,18 +590,22 @@ class Dashboard:
             self._slider_tooltips[ax_slider] = tip
             self._ax_tooltips[ax_slider] = tip
 
-        # --- Sim Speed slider (log scale) + editable TextBox ---
-        speed_y = slider_top_y - 0.03 * n_sliders
-        ax_speed = fig.add_axes([0.15, speed_y, 0.35, 0.02])
-        # Log10 slider: -2 to 3 → speed 0.01x to 1000x
-        # Default: log10(10) = 1.0
+        # ---- Left column: "Sim Speed" sub-header + slider + button ----
+        speed_section_y = slider_top_y - row_h * n_sliders - 0.006
+        fig.text(
+            left_x, speed_section_y + 0.012,
+            "Sim Speed",
+            ha="left", va="bottom", fontsize=8, fontweight="bold",
+            color="0.4",
+        )
+        speed_y = speed_section_y - 0.01
+        ax_speed = fig.add_axes([left_x, speed_y, 0.14, 0.016])
         self._speed_slider = Slider(
-            ax_speed, "Sim Speed",
+            ax_speed, "",
             valmin=-2.0, valmax=3.0,
-            valinit=0.0, valstep=None,  # log10(1x) = 0
+            valinit=0.0, valstep=None,
         )
         self._speed_slider.label.set_fontsize(8)
-        # Hide the slider's own value text (textbox is the sole display)
         self._speed_slider.valtext.set_visible(False)
         self._speed_slider.on_changed(self._on_speed_slider_changed)
         self._ax_tooltips[ax_speed] = (
@@ -502,9 +614,9 @@ class Dashboard:
             "10 = 10 times faster, 0.1 = 10 times "
             "slower. Range: 0.01 to 1000."
         )
-
         # Editable speed value with units label
-        ax_speed_text = fig.add_axes([0.52, speed_y, 0.07, 0.02])
+        speed_text_x = left_x + 0.16
+        ax_speed_text = fig.add_axes([speed_text_x, speed_y, 0.045, 0.016])
         self._speed_textbox = TextBox(
             ax_speed_text, "", initial="1",
         )
@@ -514,31 +626,82 @@ class Dashboard:
             "Examples: 0.1 for slow motion, 100 for "
             "fast forward."
         )
-        # Units label after the textbox
         fig.text(
-            0.60, speed_y + 0.01,
-            "\u00d7 wall-clock time",
-            ha="left", va="center", fontsize=8, color="0.3",
+            speed_text_x + 0.055, speed_y + 0.008,
+            "\u00d7 real time",
+            ha="left", va="center", fontsize=7, color="0.4",
         )
 
-        # --- Buttons ---
-        button_y = 0.02
-        ax_pause = fig.add_axes([0.75, button_y, 0.08, 0.03])
+        # Start / Resume button
+        pause_y = speed_y - 0.024
+        ax_pause = fig.add_axes([left_x, pause_y, 0.065, 0.02])
         self.btn_pause = Button(ax_pause, "Start", hovercolor='0.8')
         self.btn_pause.on_clicked(self._toggle_pause)
         self.btn_pause.label.set_fontsize(8)
 
-        ax_reset_zoom = fig.add_axes([0.84, button_y, 0.1, 0.03])
-        self._btn_reset_zoom = Button(
-            ax_reset_zoom, "Reset Zoom", hovercolor='0.8'
+        # Save Log button (right of Start button)
+        ax_save_log = fig.add_axes([left_x + 0.08, pause_y, 0.075, 0.02])
+        self._btn_save_log = Button(ax_save_log, "Save Log", hovercolor='0.8')
+        self._btn_save_log.on_clicked(self._save_log)
+        self._btn_save_log.label.set_fontsize(8)
+
+        # ---- Right column: Simulator parameter sliders ----
+        _cfg = self.env.config
+        _param_initvals = {
+            "murphree_efficiency": float(_cfg.simulation.murphree_efficiency),
+            "tau_L": float(_cfg.hydraulics.tau_L),
+            "j": float(_cfg.hydraulics.j),
+            "q": float(_cfg.feed.q),
+            "z_F": float(_cfg.feed.z_F),
+        }
+        self._param_sliders = {}
+        for i, spec in enumerate(_PARAM_SLIDER_SPECS):
+            y_pos = slider_top_y - row_h * i
+            ax_param = fig.add_axes([right_x, y_pos, right_w, 0.016])
+            init_val = _param_initvals.get(spec["key"], spec["default"])
+            slider = Slider(
+                ax_param, spec["label"],
+                valmin=spec["low"], valmax=spec["high"],
+                valinit=init_val,
+                valstep=None,
+            )
+            slider.label.set_fontsize(8)
+            slider.valtext.set_fontsize(7)
+            slider.on_changed(self._on_param_slider_changed)
+            self._param_sliders[spec["key"]] = slider
+            tip = spec["tooltip"]
+            tip += f" Range: {spec['low']} to {spec['high']}."
+            self._ax_tooltips[ax_param] = tip
+
+        # ---- Right column: "Apply Parameters" button (starts grayed-out) ----
+        apply_y = slider_top_y - row_h * n_param_sliders - 0.004
+        ax_apply = fig.add_axes([right_x, apply_y, 0.11, 0.02])
+        self._btn_apply = Button(ax_apply, "Apply Parameters", hovercolor='0.8')
+        self._btn_apply.on_clicked(self._on_apply_params)
+        self._btn_apply.label.set_fontsize(8)
+        self._params_dirty = False
+        self._set_apply_btn_enabled(False)
+        self._ax_tooltips[ax_apply] = (
+            "Apply changed simulator parameters. Rebuilds "
+            "the simulation (takes 1-2 seconds)."
         )
-        self._btn_reset_zoom.on_clicked(self._reset_zoom)
-        self._btn_reset_zoom.label.set_fontsize(8)
+
+        # ---- Right column: "Auto-Tune" button (next to Apply) ----
+        ax_tune = fig.add_axes([right_x + 0.12, apply_y, 0.09, 0.02])
+        self._btn_tune = Button(ax_tune, "Tune Controllers", hovercolor='0.8')
+        self._btn_tune.on_clicked(self._on_auto_tune)
+        self._btn_tune.label.set_fontsize(8)
+        self._set_tune_btn_enabled(False)  # starts grayed; __init__ checks cache
+        self._ax_tooltips[ax_tune] = (
+            "Auto-tune PI controller gains for the current "
+            "simulator parameters. Takes 4-8 seconds. "
+            "Results are cached for reuse."
+        )
 
         # --- Help text ---
         fig.text(
-            0.08, 0.005,
-            "Tip: Pan/zoom with toolbar icons. Press 'r' or double-click a plot to reset zoom.",
+            0.02, 0.005,
+            "Tip: Hover over any plot or slider for a description.",
             ha="left", va="bottom", fontsize=7, color="0.5",
             fontstyle="italic",
         )
@@ -591,8 +754,7 @@ class Dashboard:
 
     def _on_key_press(self, event):
         """Handle keyboard shortcuts."""
-        if event.key == "r":
-            self._reset_zoom(event)
+        pass
 
     def _on_click(self, event):
         """Double-click on a plot to reset its zoom."""
@@ -611,17 +773,6 @@ class Dashboard:
                     self._y_min_smooth.pop("T_profile", None)
                     self._y_max_smooth.pop("T_profile", None)
                 self.fig.canvas.draw_idle()
-
-    def _reset_zoom(self, event):
-        """Reset all axes to their original limits."""
-        for ax in self.fig.axes:
-            if ax in self._original_xlims:
-                ax.set_xlim(self._original_xlims[ax])
-                ax.set_ylim(self._original_ylims[ax])
-        # Clear all smooth y-axis tracking
-        self._y_min_smooth.clear()
-        self._y_max_smooth.clear()
-        self.fig.canvas.draw_idle()
 
     def _on_resize(self, event):
         """Handle window resize. Gridspec manages layout automatically."""
@@ -658,6 +809,305 @@ class Dashboard:
         self._speed_slider.set_val(log_val)
 
     # ------------------------------------------------------------------
+    # Simulator parameter callbacks
+    # ------------------------------------------------------------------
+
+    def _set_apply_btn_enabled(self, enabled):
+        """Toggle the Apply Parameters button appearance.
+
+        Args:
+            enabled: If True, show normal button colors. If False, gray out.
+        """
+        if enabled:
+            self._btn_apply.color = '0.85'
+            self._btn_apply.hovercolor = '0.7'
+            self._btn_apply.label.set_color('black')
+        else:
+            self._btn_apply.color = '0.93'
+            self._btn_apply.hovercolor = '0.93'
+            self._btn_apply.label.set_color('0.65')
+        self._btn_apply.ax.set_facecolor(self._btn_apply.color)
+
+    def _set_tune_btn_enabled(self, enabled):
+        """Toggle the Auto-Tune button appearance.
+
+        Args:
+            enabled: If True, show normal button colors. If False, gray out.
+        """
+        if enabled:
+            self._btn_tune.color = '0.85'
+            self._btn_tune.hovercolor = '0.7'
+            self._btn_tune.label.set_color('black')
+        else:
+            self._btn_tune.color = '0.93'
+            self._btn_tune.hovercolor = '0.93'
+            self._btn_tune.label.set_color('0.65')
+        self._btn_tune.ax.set_facecolor(self._btn_tune.color)
+
+    def _on_param_slider_changed(self, val):
+        """Enable the Apply button when any parameter slider moves."""
+        if not self._params_dirty:
+            self._params_dirty = True
+            self._set_apply_btn_enabled(True)
+
+    def _on_apply_params(self, event):
+        """Rebuild the simulation with current parameter slider values.
+
+        Pauses the simulation, builds a new ColumnConfig from slider
+        values, calls env.update_config(), clears history, and grays
+        out the button.
+        """
+        if not self._params_dirty:
+            return
+
+        import jax.numpy as jnp
+        from jax_distillation.core.hydraulics import create_default_hydraulic_params
+
+        # Pause
+        self._paused = True
+        self.btn_pause.label.set_text("Resume")
+
+        # Show recompiling status
+        self._time_text.set_text("Recompiling...")
+        self.fig.canvas.draw()
+
+        # Read param slider values
+        murphree = self._param_sliders["murphree_efficiency"].val
+        tau_L = self._param_sliders["tau_L"].val
+        j_val = self._param_sliders["j"].val
+        q = self._param_sliders["q"].val
+        z_F = self._param_sliders["z_F"].val
+
+        # Log the parameter change event
+        self._log_event(
+            f"param_change:murphree={murphree:.2f}"
+            f";tau_L={tau_L:.2f};j={j_val:.2f}"
+            f";q={q:.2f};z_F={z_F:.2f}"
+        )
+
+        # Build new config via nested replace
+        config = self.env.config
+        new_sim = config.simulation.replace(
+            murphree_efficiency=jnp.array(murphree),
+        )
+        new_feed = config.feed.replace(
+            q=jnp.array(q),
+            z_F=jnp.array(z_F),
+        )
+        # Rebuild hydraulics from scratch (tau_L and j affect derived params)
+        new_hydraulics = create_default_hydraulic_params(
+            column_diameter=float(config.geometry.column_diameter),
+            weir_height=float(config.geometry.weir_height),
+            tray_spacing=float(config.geometry.tray_spacing),
+            tau_L=tau_L,
+            j=j_val,
+        )
+        new_config = config.replace(
+            simulation=new_sim,
+            feed=new_feed,
+            hydraulics=new_hydraulics,
+        )
+
+        # Reset to base (un-tuned) control config before rebuilding
+        self.env.control_config = self._base_control_config
+
+        # Apply new column config (rebuilds JIT functions + resets state)
+        self.env.update_config(new_config)
+
+        # Check tuning cache for the new column config and apply if available
+        self._check_and_apply_tuning()
+
+        # Clear dashboard state
+        self._init_history()
+        self._step_count = 0
+        self._sim_debt = 0.0
+        self._y_min_smooth.clear()
+        self._y_max_smooth.clear()
+
+        # Gray out button
+        self._params_dirty = False
+        self._set_apply_btn_enabled(False)
+
+    # ------------------------------------------------------------------
+    # Auto-tuning
+    # ------------------------------------------------------------------
+
+    def _check_and_apply_tuning(self):
+        """Check tuning cache and apply tuned PI gains if available.
+
+        If cached tuning exists for the current (column_config, base_control_config)
+        pair, applies it immediately and grays out the Auto-Tune button.
+        Otherwise enables the button so the user can trigger tuning.
+        """
+        from jax_distillation.control.tuning_cache import config_hash, load_tuning
+
+        tune_key = config_hash(self.env.config, self._base_control_config)
+        cached = load_tuning(tune_key, str(self._tune_cache_dir))
+
+        if cached is not None:
+            # Cache hit — apply tuned config (fast, reads from cache)
+            from jax_distillation.control.tuning import auto_tune
+            tuned = auto_tune(
+                self.env.config, self._base_control_config,
+                cache_dir=str(self._tune_cache_dir),
+            )
+            self.env.update_control_config(tuned)
+            self._set_tune_btn_enabled(False)
+        else:
+            # Cache miss — offer the button
+            self._set_tune_btn_enabled(True)
+
+    def _on_auto_tune(self, event):
+        """Run auto-tuning for current simulator parameters.
+
+        Pauses the simulation, runs step-test identification and SIMC
+        tuning (~4-8 seconds), applies the result, and caches it.
+        """
+        # Ignore if tuning already cached (button should be grayed out)
+        from jax_distillation.control.tuning_cache import config_hash, load_tuning
+        tune_key = config_hash(self.env.config, self._base_control_config)
+        if load_tuning(tune_key, str(self._tune_cache_dir)) is not None:
+            return
+
+        # Pause simulation
+        self._paused = True
+        self.btn_pause.label.set_text("Resume")
+        self._time_text.set_text("Auto-tuning PI controllers...")
+        self.fig.canvas.draw()
+
+        # Run auto-tuning (blocking, ~4-8 seconds)
+        from jax_distillation.control.tuning import auto_tune
+        tuned = auto_tune(
+            self.env.config, self._base_control_config,
+            cache_dir=str(self._tune_cache_dir), verbose=True,
+        )
+
+        # Apply tuned config
+        self.env.update_control_config(tuned)
+        self._set_tune_btn_enabled(False)
+
+        # Update status and log the event
+        self._time_text.set_text("Tuning complete — PI gains updated")
+        self._log_event("auto_tune")
+        self.fig.canvas.draw_idle()
+
+    # ------------------------------------------------------------------
+    # Session logging
+    # ------------------------------------------------------------------
+
+    _LOG_COLUMNS = [
+        "wall_time", "sim_step", "sim_time",
+        "x_D", "x_B", "Q_R", "reflux_ratio", "D", "B", "M_cond", "M_reb",
+        "speed_mult", "event",
+    ]
+
+    def _log_step(self, info):
+        """Append one data row from a simulation step to the log buffer.
+
+        Args:
+            info: Info dict from env.step / multi_step (same as _update_history).
+        """
+        outputs = info.get("outputs", {})
+        control = info.get("control", {})
+        sim_time = float(self.env._state.t) if self.env._state is not None else 0.0
+
+        row = {
+            "wall_time": datetime.now().isoformat(timespec="milliseconds"),
+            "sim_step": self._step_count,
+            "sim_time": f"{sim_time:.4f}",
+            "x_D": f"{outputs.get('x_D', float('nan')):.6f}",
+            "x_B": f"{outputs.get('x_B', float('nan')):.6f}",
+            "Q_R": f"{control.get('Q_R_cmd', outputs.get('Q_R', float('nan'))):.4f}",
+            "reflux_ratio": f"{control.get('reflux_ratio_cmd', float('nan')):.4f}",
+            "D": f"{control.get('D_cmd', outputs.get('D', float('nan'))):.6f}",
+            "B": f"{control.get('B_cmd', outputs.get('B', float('nan'))):.6f}",
+            "M_cond": f"{info.get('condenser_holdup', float('nan')):.4f}",
+            "M_reb": f"{info.get('reboiler_holdup', float('nan')):.4f}",
+            "speed_mult": f"{self._speed_mult:g}",
+            "event": "",
+        }
+        self._log_rows.append(row)
+
+    def _log_event(self, event_str):
+        """Append an event row to the log buffer.
+
+        Args:
+            event_str: Description of the event (e.g. "pause", "reset",
+                       "param_change:murphree=0.9;tau_L=5.0").
+        """
+        sim_time = float(self.env._state.t) if self.env._state is not None else 0.0
+
+        row = {
+            "wall_time": datetime.now().isoformat(timespec="milliseconds"),
+            "sim_step": self._step_count,
+            "sim_time": f"{sim_time:.4f}",
+            "x_D": f"{self.history['x_D'][-1]:.6f}",
+            "x_B": f"{self.history['x_B'][-1]:.6f}",
+            "Q_R": f"{self.history['Q_R'][-1]:.4f}",
+            "reflux_ratio": f"{self.history['reflux_ratio'][-1]:.4f}",
+            "D": f"{self.history['D'][-1]:.6f}",
+            "B": f"{self.history['B'][-1]:.6f}",
+            "M_cond": f"{self.history['M_cond'][-1]:.4f}",
+            "M_reb": f"{self.history['M_reb'][-1]:.4f}",
+            "speed_mult": f"{self._speed_mult:g}",
+            "event": event_str,
+        }
+        self._log_rows.append(row)
+
+    def _flush_log(self, event=None):
+        """Write accumulated log rows to the auto-log CSV file.
+
+        Overwrites the file each time with a metadata header and all rows.
+
+        Args:
+            event: Ignored (accepted so this can be a matplotlib callback).
+        """
+        if not self._log_rows:
+            return
+
+        self._log_dir.mkdir(parents=True, exist_ok=True)
+
+        # Build metadata header from current config
+        cfg = self.env.config
+        meta_lines = [
+            f"# Dashboard session started: {self._log_rows[0]['wall_time']}",
+            (
+                f"# Config: murphree={float(cfg.simulation.murphree_efficiency):.2f}"
+                f", tau_L={float(cfg.hydraulics.tau_L):.2f}"
+                f", j={float(cfg.hydraulics.j):.2f}"
+                f", q={float(cfg.feed.q):.2f}"
+                f", z_F={float(cfg.feed.z_F):.2f}"
+            ),
+        ]
+
+        with open(self._log_file, "w", newline="") as f:
+            for line in meta_lines:
+                f.write(line + "\n")
+            writer = csv.DictWriter(f, fieldnames=self._LOG_COLUMNS)
+            writer.writeheader()
+            writer.writerows(self._log_rows)
+
+        self._log_last_flush = time.monotonic()
+
+    def _save_log(self, event):
+        """Copy the current log to a timestamped file for permanent keeping.
+
+        Args:
+            event: Ignored (matplotlib button callback).
+        """
+        self._flush_log()
+        if not self._log_file.exists():
+            return
+
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dest = self._log_dir / f"dashboard_{timestamp}.csv"
+        shutil.copy2(self._log_file, dest)
+
+        # Update status text to confirm
+        self._time_text.set_text(f"Log saved: {dest.name}")
+        self.fig.canvas.draw_idle()
+
+    # ------------------------------------------------------------------
     # Core dashboard logic
     # ------------------------------------------------------------------
 
@@ -665,6 +1115,7 @@ class Dashboard:
         """Toggle pause/resume."""
         self._paused = not self._paused
         self.btn_pause.label.set_text("Resume" if self._paused else "Pause")
+        self._log_event("pause" if self._paused else "resume")
 
     def _read_sliders(self):
         """Read current slider values and encode to action array."""
@@ -850,15 +1301,20 @@ class Dashboard:
 
         # Step environment (uses scan-batched multi_step for efficiency)
         infos, terminated = self.env.multi_step(action, n_steps)
-        self._step_count += n_steps
 
-        # Update history from all step outputs
+        # Update history and log from all step outputs
         for info in infos:
+            self._step_count += 1
             self._update_history(info)
+            self._log_step(info)
 
         if terminated:
             self.env.reset()
             self._last_animate_time = time.monotonic()
+
+        # Periodic log flush
+        if time.monotonic() - self._log_last_flush >= self._log_flush_interval:
+            self._flush_log()
 
         # Update plots once with the final info
         if infos:
@@ -869,6 +1325,9 @@ class Dashboard:
 
         Opens a Matplotlib window with animation. Close the window to stop.
         """
+        self._log_dir.mkdir(parents=True, exist_ok=True)
+        self.fig.canvas.mpl_connect("close_event", self._flush_log)
+
         self.anim = FuncAnimation(
             self.fig,
             self._animate,
@@ -892,6 +1351,9 @@ class Dashboard:
         action = self.action_spec.default_action()
         infos, _ = self.env.multi_step(action, n_steps)
         for info in infos:
+            self._step_count += 1
             self._update_history(info)
+            self._log_step(info)
 
+        self._flush_log()
         return dict(self.history)

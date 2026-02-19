@@ -165,6 +165,36 @@ class DistillationColumnEnv(gym.Env):
         else:
             self._batched_step_fn = None
 
+    def update_config(self, new_config: ColumnConfig):
+        """Replace the column config, rebuild JIT functions, and reset state.
+
+        Use this when simulator parameters (Murphree efficiency, hydraulics,
+        feed conditions, etc.) change at runtime.  Rebuilding the JIT step
+        functions takes 1-2 seconds.
+
+        Args:
+            new_config: New ColumnConfig to use.
+        """
+        self.config = new_config
+        self._jit_step_fn = jax.jit(make_column_step_fn(self.config))
+        if self.control_config is not None:
+            self._batched_step_fn = self._make_scan_step_fn()
+        self.reset()
+
+    def update_control_config(self, new_control_config):
+        """Replace the control config, rebuild scan function, reset control state.
+
+        Use this when PI gains change (e.g., after auto-tuning).  Does not
+        change the action spec or action space since only Kp/Ti are affected.
+
+        Args:
+            new_control_config: New ControlSystemConfig with tuned PI params.
+        """
+        self.control_config = new_control_config
+        self._batched_step_fn = self._make_scan_step_fn()
+        from jax_distillation.control.state import create_control_state
+        self._control_state = create_control_state(new_control_config)
+
     def reset(
         self,
         *,
