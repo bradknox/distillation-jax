@@ -124,6 +124,12 @@ _SLIDER_TOOLTIPS = {
     ),
 }
 
+# Quantized step counts for multi_step to limit JIT recompilations.
+# Each unique n_steps triggers a ~1.3s JAX retrace; restricting to a
+# small bucket set means all traces are cached after brief warmup.
+# multi_step uses a Python loop for n_steps <= 5, so buckets start at 8.
+_SCAN_STEP_BUCKETS = (8, 16, 32, 64, 128, 256, 500)
+
 # Plain-English titles, y-axis labels, and jargon-free tooltip descriptions
 _TREND_META = {
     "x_D": {
@@ -344,6 +350,9 @@ class Dashboard:
 
         # Check tuning cache for initial config
         self._check_and_apply_tuning()
+
+        # JIT warmup queue: each bucket is compiled on a paused frame
+        self._jit_warmup_queue = list(_SCAN_STEP_BUCKETS)
 
     def _init_history(self):
         """Initialize history buffers for trend plots."""
@@ -796,6 +805,10 @@ class Dashboard:
         """Update speed from log-scale slider."""
         self._speed_mult = 10.0 ** val
         self._speed_textbox.set_val(f"{self._speed_mult:g}")
+        # Reset timing so the first frame after speed change doesn't
+        # compute a huge burst of steps from accumulated wall-clock debt.
+        self._last_animate_time = time.monotonic()
+        self._sim_debt = 0.0
 
     def _on_speed_text_submit(self, text):
         """Update speed from text box entry."""
@@ -807,6 +820,8 @@ class Dashboard:
         self._speed_mult = speed_mult
         log_val = max(-2.0, min(3.0, math.log10(max(0.01, speed_mult))))
         self._speed_slider.set_val(log_val)
+        self._last_animate_time = time.monotonic()
+        self._sim_debt = 0.0
 
     # ------------------------------------------------------------------
     # Simulator parameter callbacks
@@ -924,6 +939,9 @@ class Dashboard:
         self._y_min_smooth.clear()
         self._y_max_smooth.clear()
 
+        # Re-queue JIT warmup (new _batched_step_fn invalidates old traces)
+        self._jit_warmup_queue = list(_SCAN_STEP_BUCKETS)
+
         # Gray out button
         self._params_dirty = False
         self._set_apply_btn_enabled(False)
@@ -985,6 +1003,9 @@ class Dashboard:
         # Apply tuned config
         self.env.update_control_config(tuned)
         self._set_tune_btn_enabled(False)
+
+        # Re-queue JIT warmup (new _batched_step_fn invalidates old traces)
+        self._jit_warmup_queue = list(_SCAN_STEP_BUCKETS)
 
         # Update status and log the event
         self._time_text.set_text("Tuning complete — PI gains updated")
@@ -1271,6 +1292,49 @@ class Dashboard:
             f"Speed: {self._format_speed(self._speed_mult)}"
         )
 
+    def _maybe_warmup_jit(self):
+        """Pre-compile one scan bucket size per call during paused frames.
+
+        Each unique n_steps shape passed to the JIT-compiled scan function
+        triggers a ~1-2s retrace.  By warming all bucket sizes while the
+        dashboard is paused (before the user clicks Start), speed changes
+        during live operation become stall-free.
+        """
+        if not self._jit_warmup_queue:
+            return
+        if self.env._batched_step_fn is None:
+            self._jit_warmup_queue.clear()
+            return
+
+        bucket = self._jit_warmup_queue.pop(0)
+        remaining = len(self._jit_warmup_queue)
+
+        # Show progress
+        self._time_text.set_text(
+            f"Warming up JIT ({len(_SCAN_STEP_BUCKETS) - remaining}"
+            f"/{len(_SCAN_STEP_BUCKETS)})..."
+        )
+        self.fig.canvas.draw_idle()
+
+        # Save env state — warmup must not advance the simulation
+        saved_state = self.env._state
+        saved_ctrl = self.env._control_state
+        saved_rng = self.env._rng_key
+        saved_steps = self.env._step_count
+
+        action = self.action_spec.default_action()
+        self.env.multi_step(action, bucket)
+
+        # Restore
+        self.env._state = saved_state
+        self.env._control_state = saved_ctrl
+        self.env._rng_key = saved_rng
+        self.env._step_count = saved_steps
+
+        if not self._jit_warmup_queue:
+            self._time_text.set_text("Ready \u2014 click Start")
+            self.fig.canvas.draw_idle()
+
     def _animate(self, frame):
         """Animation callback: step env and update display.
 
@@ -1280,6 +1344,7 @@ class Dashboard:
         if self._paused:
             self._last_animate_time = time.monotonic()
             self._sim_debt = 0.0
+            self._maybe_warmup_jit()
             return
 
         now = time.monotonic()
@@ -1289,13 +1354,23 @@ class Dashboard:
         # Accumulate sim-seconds owed (carries fractional steps across frames)
         self._sim_debt += elapsed_wall * self._speed_mult
         n_steps = int(self._sim_debt / self._sim_dt + 1e-9)
-        self._sim_debt -= n_steps * self._sim_dt
 
         # Cap to prevent spiral-of-death (if window was hidden or system lagged)
         n_steps = min(n_steps, 500)
 
         if n_steps == 0:
             return
+
+        # Quantize to a fixed bucket set so multi_step's jax.lax.scan sees
+        # only a few distinct array shapes, avoiding repeated JIT retracing.
+        # The debt tracker absorbs any overshoot or undershoot.
+        if n_steps > 5:
+            for b in _SCAN_STEP_BUCKETS:
+                if b >= n_steps:
+                    n_steps = b
+                    break
+
+        self._sim_debt -= n_steps * self._sim_dt
 
         action = self._read_sliders()
 
