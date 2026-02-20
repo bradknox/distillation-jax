@@ -53,6 +53,7 @@ from jax_distillation.core.hydraulics import (
     is_weeping,
 )
 from jax_distillation.core.types import ThermoParams
+from jax_distillation.core.validation import assert_column_state
 
 
 class FullColumnState(NamedTuple):
@@ -553,7 +554,7 @@ def column_step(
             Mx_reb_corrected / jnp.maximum(M_reb_corrected, 1e-6), 0.0, 1.0
         )
         T_reb_corrected = bubble_point_temperature(
-            x_reb_corrected, P, thermo, T_init=new_reboiler.T
+            x_reb_corrected, P, thermo, T_init=jnp.array(350.0)
         )
         new_reboiler = ReboilerState(
             M=M_reb_corrected, x=x_reb_corrected, T=T_reb_corrected
@@ -919,21 +920,24 @@ def create_initial_column_state(
     V_prev = jnp.ones(n_trays + 1) * V_est
 
     # Reboiler (at bottom conditions)
-    # Use jnp.asarray to ensure JAX compatibility without float() conversion
+    # Compute initial temperature from bubble point to avoid seeding the
+    # Newton solver with an unphysical guess outside the Antoine valid range.
+    P = config.P
+    thermo = config.thermo
     reboiler = ReboilerState(
         M=jnp.asarray(config.controllers.M_setpoint_reboiler),
         x=jnp.asarray(x_bottom),
-        T=jnp.asarray(tray_T[-1] + 5.0),  # Slightly hotter than bottom tray
+        T=bubble_point_temperature(jnp.asarray(x_bottom), P, thermo, T_init=jnp.array(350.0)),
     )
 
     # Condenser (at top conditions)
     condenser = CondenserState(
         M=jnp.asarray(config.controllers.M_setpoint_condenser),
         x=jnp.asarray(x_top),
-        T=jnp.asarray(tray_T[0] - 5.0),  # Slightly cooler than top tray
+        T=bubble_point_temperature(jnp.asarray(x_top), P, thermo, T_init=jnp.array(350.0)),
     )
 
-    return FullColumnState(
+    initial_state = FullColumnState(
         tray_M=tray_M,
         tray_x=tray_x,
         tray_T=tray_T,
@@ -943,6 +947,16 @@ def create_initial_column_state(
         t=jnp.array(0.0),
         V_prev=V_prev,
     )
+
+    # Validate the initial state — would have caught the 390K reboiler bug.
+    # Skip validation inside JIT tracing (e.g., JaxEnv.reset) since np.asarray
+    # cannot convert traced arrays.
+    try:
+        assert_column_state(initial_state, config)
+    except jax.errors.TracerArrayConversionError:
+        pass  # Inside JIT — validation will run at the Gym env boundary instead
+
+    return initial_state
 
 
 def create_default_action(

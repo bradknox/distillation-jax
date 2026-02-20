@@ -354,10 +354,11 @@ def bubble_point_temperature(
     Returns:
         Bubble point temperature [K].
     """
-    # Use wider temperature bounds for search (Antoine will clamp internally)
-    # This allows finding bubble points outside strict Antoine validity ranges
+    # Temperature bounds for Newton solver search.
+    # Keep T_high close to Antoine T_max to avoid the flat-derivative region
+    # where Antoine internally clamps, causing the solver to get stuck.
     T_low = jnp.minimum(thermo.antoine_1.T_min, thermo.antoine_2.T_min) - 20.0
-    T_high = jnp.maximum(thermo.antoine_1.T_max, thermo.antoine_2.T_max) + 20.0
+    T_high = jnp.maximum(thermo.antoine_1.T_max, thermo.antoine_2.T_max) + 5.0
 
     # Ensure reasonable physical bounds
     T_low = jnp.maximum(T_low, 250.0)  # Below 250K is unrealistic for these mixtures
@@ -384,9 +385,15 @@ def bubble_point_temperature(
         f_plus = bubble_point_residual(T + dT, x, P, thermo)
         df_dT = (f_plus - f) / dT
 
-        # Newton step with damping and bounds
-        df_dT_safe = jnp.where(jnp.abs(df_dT) < 1e-10, 1e-10, df_dT)
-        delta_T = -f / df_dT_safe
+        # Newton step with damping and bounds.
+        # When |df/dT| is near zero (flat Antoine extrapolation region),
+        # use a conservative 1K step in the direction indicated by the
+        # residual sign instead of a wild ±10K step that causes oscillation.
+        flat_deriv = jnp.abs(df_dT) < 1e-6
+        df_dT_safe = jnp.where(flat_deriv, 1.0, df_dT)
+        newton_delta = -f / df_dT_safe
+        conservative_delta = jnp.where(f > 0, -1.0, 1.0)
+        delta_T = jnp.where(flat_deriv, conservative_delta, newton_delta)
 
         # Limit step size
         delta_T = jnp.clip(delta_T, -10.0, 10.0)
@@ -545,6 +552,67 @@ def create_ethanol_water_thermo() -> ThermoParams:
         mw_2=jnp.array(0.01802),  # Water MW [kg/mol]
         T_ref=jnp.array(298.15),  # Reference temperature [K]
     )
+
+
+def check_antoine_temperature(T: float, params: AntoineParams) -> bool:
+    """Returns True if T is within the valid Antoine range for this component.
+
+    Use this in validation functions to report which components have
+    out-of-range temperatures without affecting JIT paths.
+
+    Args:
+        T: Temperature [K] (Python float, not JAX array).
+        params: Antoine parameters for the component.
+
+    Returns:
+        True if T is within [T_min, T_max].
+    """
+    return bool(float(params.T_min) <= T <= float(params.T_max))
+
+
+def bubble_point_temperature_checked(
+    x,
+    P,
+    thermo: ThermoParams,
+    T_init=None,
+    max_iter: int = 50,
+    tol: float = 1e-6,
+) -> jnp.ndarray:
+    """Checked version of bubble_point_temperature — validates inputs before calling solver.
+
+    Use this in non-JIT paths (initial state creation, env validation).
+    The JIT paths continue to use the original bubble_point_temperature.
+
+    Args:
+        x: Liquid mole fraction of light component.
+        P: Pressure [bar].
+        thermo: Thermodynamic parameters.
+        T_init: Initial temperature guess [K]. If None, uses midpoint.
+        max_iter: Maximum iterations.
+        tol: Convergence tolerance [K].
+
+    Returns:
+        Bubble point temperature [K].
+
+    Raises:
+        AssertionError: If inputs are outside valid ranges.
+    """
+    x_val = float(x)
+    P_val = float(P)
+
+    assert 0.0 <= x_val <= 1.0, f"Composition x={x_val} outside [0, 1]"
+    assert P_val > 0, f"Pressure P={P_val} must be positive"
+
+    if T_init is not None:
+        T_init_val = float(T_init)
+        T_min = float(jnp.minimum(thermo.antoine_1.T_min, thermo.antoine_2.T_min))
+        T_max = float(jnp.maximum(thermo.antoine_1.T_max, thermo.antoine_2.T_max))
+        assert T_min - 25 <= T_init_val <= T_max + 10, (
+            f"T_init={T_init_val:.1f}K outside valid range "
+            f"[{T_min - 25:.1f}, {T_max + 10:.1f}]K"
+        )
+
+    return bubble_point_temperature(x, P, thermo, T_init, max_iter, tol)
 
 
 def create_benzene_toluene_thermo() -> ThermoParams:

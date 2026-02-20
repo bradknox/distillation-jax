@@ -629,6 +629,7 @@ class Dashboard:
         self._speed_textbox = TextBox(
             ax_speed_text, "", initial="1",
         )
+        self._speed_textbox.text_disp.set_fontsize(8)
         self._speed_textbox.on_submit(self._on_speed_text_submit)
         self._ax_tooltips[ax_speed_text] = (
             "Type a speed multiplier and press Enter. "

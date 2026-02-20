@@ -361,11 +361,50 @@ def validate_config(config: ColumnConfig) -> list[str]:
         warnings.append("Time step must be positive")
     if config.simulation.n_substeps < 1:
         warnings.append("Number of substeps must be >= 1")
-    if config.simulation.murphree_efficiency < 0 or config.simulation.murphree_efficiency > 1:
-        warnings.append("Murphree efficiency must be in [0, 1]")
+    if config.simulation.murphree_efficiency <= 0 or config.simulation.murphree_efficiency > 1:
+        warnings.append("Murphree efficiency must be in (0, 1] — zero means no mass transfer")
 
-    # Check pressure
+    # Check pressure (phase1.md Section 2.3: 0.2-1.0 bar for teaching column)
     if config.P <= 0:
         warnings.append("Pressure must be positive")
+    if config.P < 0.2 or config.P > 2.0:
+        warnings.append(
+            f"Pressure {float(config.P):.2f} bar outside recommended range [0.2, 2.0]"
+        )
+
+    # Check hydraulic parameters (phase1.md Section 1.4.2, Appendix B)
+    tau_L = float(config.hydraulics.tau_L)
+    if tau_L < 0.5 or tau_L > 15.0:
+        warnings.append(f"tau_L={tau_L:.1f}s outside valid range [0.5, 15]s")
+
+    j_val = float(config.hydraulics.j)
+    if j_val < -5.0 or j_val > 5.0:
+        warnings.append(f"j={j_val:.1f} outside valid range [-5, +5]")
+
+    # Check timestep stability (phase1.md Section 3.3: dt <= 0.1 * tau_L)
+    dt_sub = float(config.simulation.dt) / config.simulation.n_substeps
+    if dt_sub > 0.1 * tau_L:
+        warnings.append(
+            f"Substep dt={dt_sub:.3f}s > 0.1*tau_L={0.1*tau_L:.3f}s — may be unstable"
+        )
+
+    # Check geometry ranges (phase1.md Section 2.1)
+    weir_height = float(config.geometry.weir_height)
+    if weir_height < 0.005 or weir_height > 0.05:
+        warnings.append(
+            f"Weir height {weir_height*1000:.1f}mm outside typical range [5, 50]mm"
+        )
+
+    tray_spacing = float(config.geometry.tray_spacing)
+    if tray_spacing < 0.05 or tray_spacing > 0.50:
+        warnings.append(
+            f"Tray spacing {tray_spacing*1000:.0f}mm outside typical range [50, 500]mm"
+        )
+
+    hole_diameter = float(config.geometry.hole_diameter)
+    if hole_diameter < 0.001 or hole_diameter > 0.010:
+        warnings.append(
+            f"Hole diameter {hole_diameter*1000:.1f}mm outside typical range [1, 10]mm"
+        )
 
     return warnings

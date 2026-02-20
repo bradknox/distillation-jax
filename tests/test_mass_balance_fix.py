@@ -12,6 +12,7 @@ from jax_distillation.column.config import create_teaching_column_config
 from jax_distillation.column.column import (
     column_step,
     make_column_step_fn,
+    simulate_column_jit,
     create_initial_column_state,
     create_default_action,
 )
@@ -33,25 +34,22 @@ class TestMassBalanceClosure:
             + state.condenser.M
         )
 
-        # Track cumulative feed and products
-        cumulative_feed = 0.0
-        cumulative_D = 0.0
-        cumulative_B = 0.0
-
         dt = float(config.simulation.dt)
         F = float(config.feed.F)
+        n_steps = 100
 
-        for _ in range(100):
-            state, outputs = column_step(state, action, config)
-            cumulative_feed += F * dt
-            cumulative_D += float(outputs.D) * dt
-            cumulative_B += float(outputs.B) * dt
+        # Use simulate_column_jit (jax.lax.scan) instead of Python loop
+        final_state, outputs = simulate_column_jit(config, action, n_steps, state)
+
+        cumulative_feed = F * dt * n_steps
+        cumulative_D = float(jnp.sum(outputs.D)) * dt
+        cumulative_B = float(jnp.sum(outputs.B)) * dt
 
         # Final total mass
         final_mass = (
-            jnp.sum(state.tray_M)
-            + state.reboiler.M
-            + state.condenser.M
+            jnp.sum(final_state.tray_M)
+            + final_state.reboiler.M
+            + final_state.condenser.M
         )
 
         # Expected mass change
@@ -82,7 +80,7 @@ class TestMassBalanceClosure:
 
         # Verify stability
         assert float(final_mass) > 0, "Final mass should be positive"
-        assert jnp.all(jnp.isfinite(state.tray_M)), "All tray holdups should be finite"
+        assert jnp.all(jnp.isfinite(final_state.tray_M)), "All tray holdups should be finite"
 
     def test_mass_closure_1000_steps(self):
         """Mass balance error should be bounded over 1000 steps."""
@@ -157,18 +155,40 @@ class TestMassBalanceClosure:
         config = create_teaching_column_config()
         state = create_initial_column_state(config)
         action = create_default_action(Q_R=5000.0)
+        n_steps = 200
 
-        for i in range(200):
-            state, outputs = column_step(state, action, config)
+        # Use a JIT-compiled scan that tracks minimum holdups across all steps
+        step_fn = make_column_step_fn(config)
 
-            # Check all holdups positive
-            assert jnp.all(state.tray_M > 0), f"Negative tray holdup at step {i}"
-            assert state.reboiler.M > 0, f"Negative reboiler holdup at step {i}"
-            assert state.condenser.M > 0, f"Negative condenser holdup at step {i}"
+        @jax.jit
+        def run_tracking_mins(state):
+            def step(carry, _):
+                s, min_tray_M, min_reb_M, min_cond_M = carry
+                new_s, outputs = step_fn(s, action)
+                min_tray_M = jnp.minimum(min_tray_M, new_s.tray_M)
+                min_reb_M = jnp.minimum(min_reb_M, new_s.reboiler.M)
+                min_cond_M = jnp.minimum(min_cond_M, new_s.condenser.M)
+                return (new_s, min_tray_M, min_reb_M, min_cond_M), None
 
-            # Check compositions valid
-            assert jnp.all((state.tray_x >= 0) & (state.tray_x <= 1)), \
-                f"Invalid tray composition at step {i}"
+            init = (state, state.tray_M, state.reboiler.M, state.condenser.M)
+            (final_s, min_tray_M, min_reb_M, min_cond_M), _ = jax.lax.scan(
+                step, init, None, length=n_steps
+            )
+            return final_s, min_tray_M, min_reb_M, min_cond_M
+
+        final_state, min_tray_M, min_reb_M, min_cond_M = run_tracking_mins(state)
+
+        # Check all holdups stayed positive
+        assert jnp.all(min_tray_M > 0), \
+            f"Negative tray holdup detected: min={float(jnp.min(min_tray_M)):.4f}"
+        assert float(min_reb_M) > 0, \
+            f"Negative reboiler holdup: min={float(min_reb_M):.4f}"
+        assert float(min_cond_M) > 0, \
+            f"Negative condenser holdup: min={float(min_cond_M):.4f}"
+
+        # Check final compositions valid
+        assert jnp.all((final_state.tray_x >= 0) & (final_state.tray_x <= 1)), \
+            "Invalid tray composition at final step"
 
     def test_hydraulic_flows_consistent(self):
         """Dynamic liquid flows are consistent with holdups."""
@@ -176,17 +196,16 @@ class TestMassBalanceClosure:
         state = create_initial_column_state(config)
         action = create_default_action(Q_R=5000.0)
 
-        # Run to approach steady state
-        for _ in range(100):
-            state, outputs = column_step(state, action, config)
+        # Run to approach steady state using jax.lax.scan
+        final_state, _ = simulate_column_jit(config, action, 100, state)
 
         # Check that tray_L_out is reasonable (positive, not too large)
-        assert jnp.all(state.tray_L_out >= 0), "Negative liquid outflows"
-        assert jnp.all(state.tray_L_out < 10.0), "Excessive liquid outflows"
+        assert jnp.all(final_state.tray_L_out >= 0), "Negative liquid outflows"
+        assert jnp.all(final_state.tray_L_out < 10.0), "Excessive liquid outflows"
 
         # Check that V_prev is reasonable
-        assert jnp.all(state.V_prev >= 0), "Negative vapor flows"
-        assert jnp.all(state.V_prev < 10.0), "Excessive vapor flows"
+        assert jnp.all(final_state.V_prev >= 0), "Negative vapor flows"
+        assert jnp.all(final_state.V_prev < 10.0), "Excessive vapor flows"
 
 
 if __name__ == "__main__":

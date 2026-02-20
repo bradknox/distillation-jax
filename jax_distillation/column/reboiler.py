@@ -293,8 +293,9 @@ def reboiler_step(
     x_new = Mx_new / M_new
     x_new = jnp.clip(x_new, 0.0, 1.0)
 
-    # Update temperature from bubble point
-    T_new = bubble_point_temperature(x_new, P, thermo, T_init=T)
+    # Update temperature from bubble point (use fixed T_init to avoid
+    # trapping the Newton solver in the flat Antoine extrapolation region)
+    T_new = bubble_point_temperature(x_new, P, thermo, T_init=jnp.array(350.0))
 
     new_state = ReboilerState(M=M_new, x=x_new, T=T_new)
 

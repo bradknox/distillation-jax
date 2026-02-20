@@ -36,6 +36,7 @@ from jax_distillation.env.rewards import (
     create_default_reward_config,
     compute_reward,
 )
+from jax_distillation.core.validation import assert_column_state
 
 
 class DistillationColumnEnv(gym.Env):
@@ -223,6 +224,9 @@ class DistillationColumnEnv(gym.Env):
         else:
             self._state = create_initial_column_state(self.config)
 
+        # Validate initial state (catches bugs in state construction or custom states)
+        assert_column_state(self._state, self.config)
+
         self._step_count = 0
 
         # Initialize control system state if configured
@@ -272,6 +276,9 @@ class DistillationColumnEnv(gym.Env):
         # Step the simulation (using JIT-compiled function)
         self._state, outputs = self._jit_step_fn(self._state, column_action)
         self._step_count += 1
+
+        # Validate state after physics step (catches solver failures, NaN propagation)
+        assert_column_state(self._state, self.config)
 
         # Get observation
         observation = self._get_observation()
