@@ -12,8 +12,10 @@ from typing import Any
 
 from jax_distillation.column.config import (
     ColumnConfig,
+    SafetyLimits,
     create_teaching_column_config,
     create_config_with_external_control,
+    create_default_safety_limits,
 )
 from jax_distillation.column.column import (
     FullColumnState,
@@ -77,6 +79,7 @@ class DistillationColumnEnv(gym.Env):
         terminate_on_constraint_violation: bool = False,
         render_mode: str | None = None,
         control_config=None,
+        safety_limits: SafetyLimits | None = None,
     ):
         """Initialize the distillation column environment.
 
@@ -94,6 +97,8 @@ class DistillationColumnEnv(gym.Env):
                 If None, uses legacy behavior (direct action space).
                 If provided, builds ActionSpec-based action space and
                 runs control loops in step().
+            safety_limits: Safety interlock thresholds (LALL/LAHH) for
+                emergency shutdown. Uses IEC 61511 defaults if None.
         """
         super().__init__()
 
@@ -103,6 +108,7 @@ class DistillationColumnEnv(gym.Env):
         self.max_episode_steps = max_episode_steps
         self.terminate_on_constraint = terminate_on_constraint_violation
         self.render_mode = render_mode
+        self.safety_limits = safety_limits or create_default_safety_limits()
 
         # Control system
         self.control_config = control_config
@@ -309,10 +315,20 @@ class DistillationColumnEnv(gym.Env):
         if self.terminate_on_constraint and reward_components["constraint"] < -1.0:
             terminated = True
 
+        # Check safety interlocks (ESD)
+        safety_trip = self._check_safety_interlocks(
+            float(self._state.reboiler.M),
+            float(self._state.condenser.M),
+        )
+        if safety_trip is not None:
+            terminated = True
+
         truncated = self._step_count >= self.max_episode_steps
 
         # Info
         info = self._get_info()
+        if safety_trip is not None:
+            info["safety_trip"] = safety_trip
         info["reward_components"] = reward_components
         info["outputs"] = {
             "D": float(outputs.D),
@@ -461,9 +477,10 @@ class DistillationColumnEnv(gym.Env):
         self._control_state = new_ctrl_state
         self._step_count += n_steps
 
-        # 5. Unstack scan outputs into info dicts
+        # 5. Unstack scan outputs into info dicts, checking safety at each step
         stacked_outputs, stacked_actions, stacked_cond_M, stacked_reb_M = stacked
         infos = []
+        safety_trip = None
         for i in range(n_steps):
             info = {
                 "step": self._step_count - n_steps + i + 1,
@@ -485,10 +502,20 @@ class DistillationColumnEnv(gym.Env):
                     "D_cmd": float(stacked_actions.D_setpoint[i]),
                 },
             }
+            # Check safety interlocks on this step's holdups
+            if safety_trip is None:
+                safety_trip = self._check_safety_interlocks(
+                    float(stacked_reb_M[i]),
+                    float(stacked_cond_M[i]),
+                )
+            if safety_trip is not None:
+                info["safety_trip"] = safety_trip
             infos.append(info)
 
         # 6. Check termination on final state
         terminated = self._step_count >= self.max_episode_steps
+        if safety_trip is not None:
+            terminated = True
 
         return infos, terminated
 
@@ -590,6 +617,69 @@ class DistillationColumnEnv(gym.Env):
         observation = np.clip(observation, 0.0, 1.0)
 
         return observation
+
+    def _check_safety_interlocks(self, M_reb: float, M_cond: float) -> str | None:
+        """Check safety interlock thresholds against current holdups.
+
+        Implements level-based Safety Instrumented Functions (SIFs) per
+        IEC 61511. Thresholds are fractions of the vessel level range,
+        where vessel_capacity = 2 * M_setpoint (setpoint at 50%).
+
+        Args:
+            M_reb: Current reboiler holdup [mol].
+            M_cond: Current condenser holdup [mol].
+
+        Returns:
+            Description of the triggered interlock, or None if all OK.
+        """
+        sl = self.safety_limits
+        if not sl.enabled:
+            return None
+
+        M_sp_reb = float(self.config.controllers.M_setpoint_reboiler)
+        M_sp_cond = float(self.config.controllers.M_setpoint_condenser)
+
+        # Vessel capacity = 2 * setpoint (setpoint at 50% of range)
+        reb_capacity = 2.0 * M_sp_reb
+        cond_capacity = 2.0 * M_sp_cond
+
+        # Reboiler LALL — risk: dry heating of tubes
+        if M_reb < sl.reboiler_level_low_low * reb_capacity:
+            return (
+                f"Reboiler LALL: holdup {M_reb:.3f} mol < "
+                f"{sl.reboiler_level_low_low*100:.0f}% of vessel range "
+                f"({sl.reboiler_level_low_low * reb_capacity:.3f} mol). "
+                f"Trip: heat source shutdown."
+            )
+
+        # Reboiler LAHH — risk: liquid carryover
+        if M_reb > sl.reboiler_level_high_high * reb_capacity:
+            return (
+                f"Reboiler LAHH: holdup {M_reb:.3f} mol > "
+                f"{sl.reboiler_level_high_high*100:.0f}% of vessel range "
+                f"({sl.reboiler_level_high_high * reb_capacity:.3f} mol). "
+                f"Trip: feed isolation."
+            )
+
+        # Condenser LALL — risk: reflux pump cavitation
+        if M_cond < sl.condenser_level_low_low * cond_capacity:
+            return (
+                f"Condenser LALL: holdup {M_cond:.3f} mol < "
+                f"{sl.condenser_level_low_low*100:.0f}% of vessel range "
+                f"({sl.condenser_level_low_low * cond_capacity:.3f} mol). "
+                f"Trip: reflux pump shutdown."
+            )
+
+        # Condenser LAHH — risk: overfill to flare
+        if M_cond > sl.condenser_level_high_high * cond_capacity:
+            return (
+                f"Condenser LAHH: holdup {M_cond:.3f} mol > "
+                f"{sl.condenser_level_high_high*100:.0f}% of vessel range "
+                f"({sl.condenser_level_high_high * cond_capacity:.3f} mol). "
+                f"Trip: feed isolation."
+            )
+
+        return None
 
     def _get_info(self) -> dict[str, Any]:
         """Get additional information about current state.

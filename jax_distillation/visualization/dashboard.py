@@ -649,8 +649,14 @@ class Dashboard:
         self.btn_pause.on_clicked(self._toggle_pause)
         self.btn_pause.label.set_fontsize(8)
 
-        # Save Log button (right of Start button)
-        ax_save_log = fig.add_axes([left_x + 0.08, pause_y, 0.075, 0.02])
+        # Reset button (between Start and Save Log)
+        ax_reset = fig.add_axes([left_x + 0.075, pause_y, 0.055, 0.02])
+        self._btn_reset = Button(ax_reset, "Reset", hovercolor='0.8')
+        self._btn_reset.on_clicked(self._on_reset)
+        self._btn_reset.label.set_fontsize(8)
+
+        # Save Log button (right of Reset button)
+        ax_save_log = fig.add_axes([left_x + 0.14, pause_y, 0.075, 0.02])
         self._btn_save_log = Button(ax_save_log, "Save Log", hovercolor='0.8')
         self._btn_save_log.on_clicked(self._save_log)
         self._btn_save_log.label.set_fontsize(8)
@@ -1139,6 +1145,26 @@ class Dashboard:
         self.btn_pause.label.set_text("Resume" if self._paused else "Pause")
         self._log_event("pause" if self._paused else "resume")
 
+    def _on_reset(self, event):
+        """Reset the environment and clear all history."""
+        self._paused = True
+        self.btn_pause.label.set_text("Start")
+        self._log_event("reset")
+
+        # Reset environment
+        self.env.reset()
+
+        # Clear dashboard state
+        self._init_history()
+        self._step_count = 0
+        self._sim_debt = 0.0
+        self._last_animate_time = time.monotonic()
+        self._y_min_smooth.clear()
+        self._y_max_smooth.clear()
+
+        # Force a plot refresh with initial state info
+        self.fig.canvas.draw_idle()
+
     def _read_sliders(self):
         """Read current slider values and encode to action array."""
         action = np.array(
@@ -1385,8 +1411,21 @@ class Dashboard:
             self._log_step(info)
 
         if terminated:
-            self.env.reset()
-            self._last_animate_time = time.monotonic()
+            # Don't auto-reset — the user can click Reset manually.
+            # Pause the simulation so it doesn't keep stepping a done env.
+            self._paused = True
+            self.btn_pause.label.set_text("Resume")
+            # Show safety trip reason if available
+            safety_trip = None
+            for info in reversed(infos):
+                if "safety_trip" in info:
+                    safety_trip = info["safety_trip"]
+                    break
+            if safety_trip:
+                self._time_text.set_text(f"ESD: {safety_trip}")
+                self._log_event(f"safety_trip:{safety_trip}")
+            else:
+                self._log_event("auto_paused_on_termination")
 
         # Periodic log flush
         if time.monotonic() - self._log_last_flush >= self._log_flush_interval:

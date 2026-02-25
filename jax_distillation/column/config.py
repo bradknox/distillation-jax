@@ -82,6 +82,62 @@ class ControllerParams:
 
 
 @chex.dataclass
+class SafetyLimits:
+    """Safety interlock thresholds for emergency shutdown (ESD).
+
+    Modeled after industrial Safety Instrumented Systems (SIS) per IEC 61511.
+    Thresholds are expressed as fractions of vessel level range, where the
+    vessel is sized so that the normal operating setpoint is at 50% of the
+    level measurement span (standard practice in process design).
+
+    Conversion to absolute holdup:
+        vessel_capacity = 2 * M_setpoint  (setpoint at 50%)
+        LALL_holdup = level_low_low * vessel_capacity
+        LAHH_holdup = level_high_high * vessel_capacity
+
+    Attributes:
+        reboiler_level_low_low: LALL trip point as fraction of vessel range.
+            Industry standard: 0.05-0.10. Triggers: trip heat source.
+        reboiler_level_high_high: LAHH trip point as fraction of vessel range.
+            Industry standard: 0.90-0.95. Triggers: close feed valve.
+        condenser_level_low_low: LALL trip point as fraction of vessel range.
+            Industry standard: 0.05-0.10. Triggers: trip reflux pump.
+        condenser_level_high_high: LAHH trip point as fraction of vessel range.
+            Industry standard: 0.90-0.95. Triggers: cut feed to column.
+        enabled: If False, safety checks are skipped (no termination).
+    """
+
+    reboiler_level_low_low: float = 0.10
+    reboiler_level_high_high: float = 0.90
+    condenser_level_low_low: float = 0.10
+    condenser_level_high_high: float = 0.90
+    enabled: bool = True
+
+
+def create_default_safety_limits(**overrides) -> SafetyLimits:
+    """Create safety limits with industry-standard defaults.
+
+    Default values (10% LALL, 90% LAHH) follow standard HAZOP practice
+    per IEC 61511 for distillation column level interlocks.
+
+    Args:
+        **overrides: Override any SafetyLimits field by name.
+
+    Returns:
+        SafetyLimits with specified overrides applied.
+    """
+    defaults = {
+        "reboiler_level_low_low": 0.10,
+        "reboiler_level_high_high": 0.90,
+        "condenser_level_low_low": 0.10,
+        "condenser_level_high_high": 0.90,
+        "enabled": True,
+    }
+    defaults.update(overrides)
+    return SafetyLimits(**defaults)
+
+
+@chex.dataclass
 class SimulationParams:
     """Simulation parameters.
 

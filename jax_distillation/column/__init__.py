@@ -6,8 +6,10 @@ from jax_distillation.column.config import (
     FeedConditions,
     ControllerParams,
     SimulationParams,
+    SafetyLimits,
     create_teaching_column_config,
     create_config_with_external_control,
+    create_default_safety_limits,
 )
 from jax_distillation.column.column import (
     FullColumnState,
@@ -28,8 +30,10 @@ __all__ = [
     "FeedConditions",
     "ControllerParams",
     "SimulationParams",
+    "SafetyLimits",
     "create_teaching_column_config",
     "create_config_with_external_control",
+    "create_default_safety_limits",
     "FullColumnState",
     "ColumnAction",
     "ColumnOutputs",

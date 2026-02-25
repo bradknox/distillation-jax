@@ -12,7 +12,10 @@ Usage:
 Close the window to exit.
 """
 
-from jax_distillation.column.config import create_teaching_column_config
+from jax_distillation.column.config import (
+    create_teaching_column_config,
+    create_default_safety_limits,
+)
 from jax_distillation.control.config import default_industrial_config
 from jax_distillation.env.base_env import DistillationColumnEnv
 from jax_distillation.visualization.dashboard import Dashboard
@@ -29,11 +32,22 @@ def main():
     # Create control config (level loops AUTO, quality loops OFF)
     ctrl_config = default_industrial_config(config)
 
+    # Safety interlock thresholds (IEC 61511 defaults).
+    # Fractions of vessel level range; setpoint is at 50% of range.
+    # Modify here to change when emergency shutdown triggers.
+    safety_limits = create_default_safety_limits(
+        reboiler_level_low_low=0.10,    # 10% of range → trip heat source
+        reboiler_level_high_high=0.90,  # 90% of range → isolate feed
+        condenser_level_low_low=0.10,   # 10% of range → trip reflux pump
+        condenser_level_high_high=0.90, # 90% of range → isolate feed
+    )
+
     # Create environment
     env = DistillationColumnEnv(
         config=config,
         control_config=ctrl_config,
-        max_episode_steps=10000,
+        max_episode_steps=10_000_000,  # Effectively infinite; use Reset button
+        safety_limits=safety_limits,
     )
 
     print(f"\nAction spec: {env.action_spec.names}")
