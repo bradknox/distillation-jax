@@ -14,7 +14,7 @@ from jax_distillation.column.column import (
     ColumnAction,
     ColumnOutputs,
     column_step,
-    make_column_step_fn,
+    simulate_column_jit,
     create_initial_column_state,
     create_default_action,
 )
@@ -112,25 +112,18 @@ def run_to_steady_state(
     Returns:
         Tuple of (final_state, final_outputs, steps_taken, reached_steady).
     """
-    # Create JIT-compiled step function
-    step_fn = jax.jit(make_column_step_fn(config))
+    initial_state = create_initial_column_state(config)
+    final_state, stacked_outputs = simulate_column_jit(
+        config, action, max_steps, initial_state
+    )
+    final_outputs = jax.tree_util.tree_map(lambda arr: arr[-1], stacked_outputs)
 
-    state = create_initial_column_state(config)
-    reached_steady = False
+    # Approximate convergence check: run one extra step and compare
+    state_plus_one, _ = column_step(final_state, action, config)
+    metrics = check_steady_state(final_state, state_plus_one, dx_threshold=dx_threshold)
+    reached_steady = bool(metrics.is_steady)
 
-    for step in range(max_steps):
-        state_old = state
-        state, outputs = step_fn(state, action)
-
-        if step > 0 and step % check_interval == 0:
-            metrics = check_steady_state(
-                state_old, state, dx_threshold=dx_threshold
-            )
-            if metrics.is_steady:
-                reached_steady = True
-                break
-
-    return state, outputs, step + 1, reached_steady
+    return final_state, final_outputs, max_steps, reached_steady
 
 
 def fenske_minimum_stages(

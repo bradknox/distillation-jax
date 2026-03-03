@@ -13,13 +13,12 @@ import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from functools import partial
 
 from jax_distillation.column.config import create_teaching_column_config
 from jax_distillation.column.column import (
+    column_step,
     create_initial_column_state,
     create_default_action,
-    simulate_column_jit,
 )
 from jax_distillation.control.config import default_industrial_config
 from jax_distillation.env.base_env import DistillationColumnEnv
@@ -35,18 +34,22 @@ def run_controlled_simulation():
 
     # --- Uncontrolled baseline (legacy) ---
     print("\n1. Running uncontrolled simulation (legacy)...")
-    env_legacy = DistillationColumnEnv(config=config, max_episode_steps=500)
-    obs, info = env_legacy.reset(seed=42)
+    legacy_action = create_default_action(Q_R=5000.0, reflux_ratio=3.0, B_setpoint=0.03, D_setpoint=0.02)
+    legacy_init = create_initial_column_state(config)
 
-    legacy_data = {"x_D": [], "x_B": [], "M_reb": [], "M_cond": []}
-    action = np.array([5000.0, 3.0, 0.03, 0.02], dtype=np.float32)
+    def legacy_step(state, _):
+        new_state, outputs = column_step(state, legacy_action, config)
+        return new_state, (outputs.x_D, outputs.x_B, new_state.reboiler.M, new_state.condenser.M)
 
-    for _ in range(500):
-        obs, reward, terminated, truncated, info = env_legacy.step(action)
-        legacy_data["x_D"].append(info["outputs"]["x_D"])
-        legacy_data["x_B"].append(info["outputs"]["x_B"])
-        legacy_data["M_reb"].append(info["reboiler_holdup"])
-        legacy_data["M_cond"].append(info["condenser_holdup"])
+    _, (x_D_arr, x_B_arr, M_reb_arr, M_cond_arr) = jax.lax.scan(
+        legacy_step, legacy_init, None, length=500
+    )
+    legacy_data = {
+        "x_D": [float(v) for v in x_D_arr],
+        "x_B": [float(v) for v in x_B_arr],
+        "M_reb": [float(v) for v in M_reb_arr],
+        "M_cond": [float(v) for v in M_cond_arr],
+    }
 
     # --- Controlled with PI level loops ---
     print("2. Running controlled simulation (PI level loops)...")
@@ -62,8 +65,8 @@ def run_controlled_simulation():
     print(f"   Action spec: {env_ctrl.action_spec.names}")
     print(f"   Action dims: {env_ctrl.action_spec.n_dims}")
 
-    for _ in range(500):
-        obs, reward, terminated, truncated, info = env_ctrl.step(action)
+    infos, _ = env_ctrl.multi_step(action, n_steps=500)
+    for info in infos:
         ctrl_data["x_D"].append(info["outputs"]["x_D"])
         ctrl_data["x_B"].append(info["outputs"]["x_B"])
         ctrl_data["M_reb"].append(info["reboiler_holdup"])

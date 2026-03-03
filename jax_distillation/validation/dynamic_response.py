@@ -16,7 +16,7 @@ from jax_distillation.column.column import (
     ColumnAction,
     ColumnOutputs,
     column_step,
-    make_column_step_fn,
+    simulate_column_jit,
     create_initial_column_state,
     create_default_action,
 )
@@ -68,27 +68,22 @@ def run_step_response(
     Returns:
         Tuple of (states, outputs_before, outputs_after).
     """
-    # Create JIT-compiled step function
-    step_fn = jax.jit(make_column_step_fn(config))
-
-    # Warmup to initial steady state
-    state = create_initial_column_state(config)
-    outputs_before = []
-
-    for _ in range(warmup_steps):
-        state, outputs = step_fn(state, action_before)
-        outputs_before.append(outputs)
-
-    # Apply step and record response
-    states = [state]
-    outputs_after = []
-
-    for _ in range(response_steps):
-        state, outputs = step_fn(state, action_after)
-        states.append(state)
-        outputs_after.append(outputs)
-
-    return states, outputs_before, outputs_after
+    initial_state = create_initial_column_state(config)
+    state_after_warmup, stacked_before = simulate_column_jit(
+        config, action_before, warmup_steps, initial_state
+    )
+    final_state, stacked_after = simulate_column_jit(
+        config, action_after, response_steps, state_after_warmup
+    )
+    outputs_before = [
+        jax.tree_util.tree_map(lambda arr, i=i: arr[i], stacked_before)
+        for i in range(warmup_steps)
+    ]
+    outputs_after = [
+        jax.tree_util.tree_map(lambda arr, i=i: arr[i], stacked_after)
+        for i in range(response_steps)
+    ]
+    return [state_after_warmup, final_state], outputs_before, outputs_after
 
 
 def analyze_step_response(

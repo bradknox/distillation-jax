@@ -1009,14 +1009,12 @@ def simulate_column(
     if initial_state is None:
         initial_state = create_initial_column_state(config)
 
-    state = initial_state
-    outputs_list = []
-
-    for _ in range(n_steps):
-        state, outputs = column_step(state, action, config)
-        outputs_list.append(outputs)
-
-    return state, outputs_list
+    final_state, stacked_outputs = simulate_column_jit(config, action, n_steps, initial_state)
+    outputs_list = [
+        jax.tree_util.tree_map(lambda arr, i=i: arr[i], stacked_outputs)
+        for i in range(n_steps)
+    ]
+    return final_state, outputs_list
 
 
 def simulate_column_jit(

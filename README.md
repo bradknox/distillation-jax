@@ -56,14 +56,63 @@ print(f"Final distillate purity: {info['outputs']['x_D']:.3f}")
 print(f"Final bottoms purity: {info['outputs']['x_B']:.3f}")
 ```
 
+### Parallel RL Training with vmap (DistillationEnvJax)
+
+There are two environment classes with different intended uses:
+
+| Class | API style | State | Use when |
+|-------|-----------|-------|----------|
+| `DistillationColumnEnv` | Gymnasium (stateful) | Hidden inside object | Single-env training, stable-baselines3 |
+| `DistillationEnvJax` | Gymnax (functional) | Returned explicitly | Parallel training with `vmap`, PureJaxRL |
+
+`DistillationEnvJax` follows the [Gymnax](https://github.com/RobertTLange/gymnax) functional API: `reset` and `step` are pure functions that take state as input and return new state, making them directly vmappable. The combination of `jax.vmap` over environments and `jax.lax.scan` over timesteps compiles the entire rollout for all environments into a single XLA program — this is where large GPU speedups are realised.
+
+```python
+import jax
+import jax.numpy as jnp
+from jax_distillation.env import DistillationEnvJax
+
+env = DistillationEnvJax()
+params = env.default_params
+n_envs = 64
+
+# Vectorized reset: each environment gets its own random key
+keys = jax.random.split(jax.random.PRNGKey(0), n_envs)
+reset_fn = jax.vmap(env.reset, in_axes=(0, None))   # key batched, params shared
+obs_batch, state_batch = reset_fn(keys, params)
+
+# Vectorized step
+step_fn = jax.vmap(env.step, in_axes=(0, 0, 0, None))  # key/state/action batched, params shared
+
+# Combined vmap + lax.scan: entire rollout compiles into one XLA program
+@jax.jit
+def collect_rollout(key, states, n_steps=200):
+    def scan_body(carry, _):
+        key, states = carry
+        # Split one key per env + one to carry forward
+        all_keys = jax.random.split(key, n_envs + 1)
+        step_keys, key = all_keys[:n_envs], all_keys[-1]
+        actions = jnp.zeros((n_envs, 4))  # replace with policy output
+        obs, states, rewards, dones, infos = step_fn(step_keys, states, actions, params)
+        return (key, states), rewards
+
+    _, all_rewards = jax.lax.scan(scan_body, (key, states), None, length=n_steps)
+    return all_rewards  # shape: (n_steps, n_envs)
+
+key = jax.random.PRNGKey(1)
+all_rewards = collect_rollout(key, state_batch)
+print(f"Collected {all_rewards.shape[0]} steps x {all_rewards.shape[1]} envs")
+```
+
+See `examples/purejax_training.py` for a complete PPO implementation using this pattern, and `HANDOFF.md` for throughput expectations on CPU and GPU.
+
 ### Direct Simulation (without RL)
 
 ```python
 from jax_distillation import (
     create_teaching_column_config,
-    create_initial_column_state,
     create_default_action,
-    column_step,
+    simulate_column,
 )
 
 # Create column configuration
@@ -73,22 +122,23 @@ config = create_teaching_column_config(
     feed_composition=0.5,  # 50% methanol
 )
 
-# Initialize state
-state = create_initial_column_state(config)
-
 # Define control action
 action = create_default_action(
     Q_R=5000.0,      # Reboiler duty [W]
     reflux_ratio=3.0, # Reflux ratio
 )
 
-# Run simulation
-for _ in range(100):
-    state, outputs = column_step(state, action, config)
+# Run 100-step simulation using lax.scan internally (fast)
+final_state, outputs_list = simulate_column(config, action, n_steps=100)
 
-print(f"Distillate composition: {float(outputs.x_D):.3f}")
-print(f"Bottoms composition: {float(outputs.x_B):.3f}")
+print(f"Distillate composition: {float(outputs_list[-1].x_D):.3f}")
+print(f"Bottoms composition: {float(outputs_list[-1].x_B):.3f}")
 ```
+
+> **Note:** Do not call `column_step` in a Python loop — each call dispatches a
+> separate GPU kernel, causing severe slowdowns (potentially 100–1000x on GPU).
+> Always use `simulate_column` or `simulate_column_jit`, which compile the entire
+> loop into a single fused XLA program via `jax.lax.scan`.
 
 ### Vectorized Simulation with vmap
 
@@ -223,9 +273,18 @@ python examples/vectorized_sim.py
 
 ### Performance
 
-The simulator is fully JIT-compilable and vmap-compatible, enabling parallel simulation of many environments. See `examples/purejax_training.py` for PureJaxRL-style training.
+The simulator is fully JIT-compilable and `vmap`-compatible. Understanding where the speedups come from is important for setting correct expectations:
 
-*Note: Performance benchmarks not yet measured. Contributions welcome.*
+**`lax.scan` vs. Python loop (single environment):**
+Using `simulate_column` or `env.multi_step()` — which use `jax.lax.scan` internally — is meaningfully faster than a Python loop even for a single environment on CPU, because all steps compile into one fused XLA program. Expect a several-times speedup for sequential single-env simulation.
+
+**Single environment on GPU:**
+A single environment running sequentially does not benefit much from GPU, and may actually run slower than CPU. The per-step computation is too small to saturate GPU parallelism, and GPU kernel launch overhead dominates. This is well-documented behavior in the JAX RL ecosystem — see the [Brax discussion thread](https://github.com/google/brax/discussions/280) for confirmation.
+
+**Many environments in parallel (`vmap`) — where JAX really shines:**
+The 100–4000x speedups reported by JAX RL frameworks (Brax, Gymnax, PureJaxRL) come from running hundreds or thousands of environments simultaneously via `jax.vmap`, not from making a single environment faster. With `vmap`, all environments execute as a single batched GPU kernel, GPU parallelism is fully utilized, and there is zero CPU-GPU data transfer overhead between steps. The simulator supports this pattern — see the Vectorized Simulation example above.
+
+For RL training, the recommended pattern is to combine `vmap` over many environments with `lax.scan` over timesteps, so the entire rollout for all environments compiles into one XLA program. See `examples/purejax_training.py` for a PureJaxRL-style example.
 
 ## Project Structure
 
