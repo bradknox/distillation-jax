@@ -243,8 +243,12 @@ def main():
     def check_passed(results, key):
         return results.get(key, {}).get("error") is None
 
-    thermo_ok = all_results.get("thermo", {}).get("antoine_passed", False)
-    verif_ok = all_results.get("verification", {}).get("mass_passed", False)
+    thermo = all_results.get("thermo", {})
+    thermo_ok = all(
+        thermo.get(k, False) for k in ("antoine_passed", "bubble_passed", "vle_passed")
+    )
+    verif = all_results.get("verification", {})
+    verif_ok = all(verif.get(k, False) for k in ("mass_passed", "invariants_passed"))
     cola_ok = all_results.get("cola", {}).get("overall_passed", False)
     wb_ok = all_results.get("wood_berry", {}).get("overall_passed", False)
 
